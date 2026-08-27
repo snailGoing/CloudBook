@@ -9,6 +9,23 @@ import (
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
+// Break caught: changing SyncProducer away from franz-go's real
+// ProduceSync signature prevents process wiring from accepting *kgo.Client.
+var _ SyncProducer = (*kgo.Client)(nil)
+
+func TestNewClientRequiresAllInSyncReplicaAcknowledgements(t *testing.T) {
+	// Break caught: a process can construct a publisher whose ProduceSync call
+	// returns before Kafka's durable broker acknowledgement.
+	client, err := NewClient([]string{"kafka-00.internal:9092"})
+	if err != nil {
+		t.Fatalf("NewClient() error = %v", err)
+	}
+	defer client.Close()
+	if got := client.OptValue(kgo.RequiredAcks); got != kgo.AllISRAcks() {
+		t.Fatalf("RequiredAcks = %#v, want %#v", got, kgo.AllISRAcks())
+	}
+}
+
 func TestPublisherWaitsForBrokerAcknowledgementWithDecimalKeyAndEventIDHeader(t *testing.T) {
 	// Break caught: asynchronous publication, a non-decimal key, missing binary
 	// event ID header, or publishing a payload other than the redacted outbox data.
@@ -46,7 +63,7 @@ type recordingClient struct {
 	err     error
 }
 
-func (c *recordingClient) ProduceSync(_ context.Context, records ...*kgo.Record) error {
+func (c *recordingClient) ProduceSync(_ context.Context, records ...*kgo.Record) kgo.ProduceResults {
 	c.records = append(c.records, records...)
-	return c.err
+	return kgo.ProduceResults{{Record: records[0], Err: c.err}}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -99,6 +100,31 @@ func TestRunOnceRetriesAfterPartialPublicationWithoutPublishingLaterTopics(t *te
 	}
 }
 
+func TestRunOnceDoesNotAttemptAuditAfterStateTopicFailure(t *testing.T) {
+	// Break caught: publishing the audit topic after the first broker failure.
+	clock := fixedClock{now: time.Date(2026, 8, 27, 1, 2, 3, 0, time.UTC)}
+	event := testEvent(7)
+	event.RetryCount = 2
+	store := &fakeStore{events: []domain.OutboxEvent{event}}
+	publisher := &fakePublisher{store: store, failTopic: "bookshelf.state.changed.v1", err: errors.New("unavailable")}
+	config := testConfig(clock)
+	config.MaxRetries = 3
+	r := relay.New(store, publisher, config)
+
+	if err := r.RunOnce(context.Background(), "cluster-00", "outbox_event_00"); err != nil {
+		t.Fatalf("RunOnce() error = %v", err)
+	}
+	if got, want := publisher.topics(), []string{"bookshelf.state.changed.v1"}; !equalStrings(got, want) {
+		t.Fatalf("published topics = %v, want %v", got, want)
+	}
+	if len(store.failed) != 1 || store.failed[0].retryCount != 3 || !store.failed[0].dead {
+		t.Fatalf("failed transitions = %#v, want one terminal retry", store.failed)
+	}
+	if len(store.sent) != 0 {
+		t.Fatalf("sent events = %x, want none", store.sent)
+	}
+}
+
 func TestRunOnceCapsExponentialBackoffAndMarksDeadAtRetryLimit(t *testing.T) {
 	// Break caught: unbounded/overflowing backoff or treating terminal attempts
 	// as another pending retry.
@@ -173,6 +199,25 @@ func TestRunStartsExactlyOneWorkerPerConfiguredClusterTableAndStopsOnCancellatio
 		}
 	case <-time.After(time.Second):
 		t.Fatal("Run() did not stop after cancellation")
+	}
+}
+
+func TestRunRetainsWorkerFailureAfterWorkersFinish(t *testing.T) {
+	// Break caught: selecting the completed worker WaitGroup branch after an
+	// already-recorded worker error and reporting a clean shutdown instead.
+	previousProcs := runtime.GOMAXPROCS(2)
+	defer runtime.GOMAXPROCS(previousProcs)
+	workerErr := errors.New("claim failed")
+	for iteration := 0; iteration < 32; iteration++ {
+		config := testConfig(fixedClock{now: time.Now().UTC()})
+		config.Targets = make([]routing.Route, 0, 256)
+		for target := 0; target < 256; target++ {
+			config.Targets = append(config.Targets, routing.Route{ClusterID: fmt.Sprintf("cluster-%03d", target), OutboxTable: "outbox_event_00"})
+		}
+		r := relay.New(failingStore{err: workerErr}, &fakePublisher{store: &fakeStore{}}, config)
+		if err := r.Run(context.Background()); !errors.Is(err, workerErr) {
+			t.Fatalf("Run() iteration %d error = %v, want retained worker error %v", iteration, err, workerErr)
+		}
 	}
 }
 
@@ -272,6 +317,20 @@ func (p *fakePublisher) topics() []string {
 type blockingStore struct {
 	*fakeStore
 	started chan string
+}
+
+type failingStore struct{ err error }
+
+func (s failingStore) Claim(context.Context, routing.Route, time.Time, time.Time, int) ([]domain.OutboxEvent, error) {
+	return nil, s.err
+}
+
+func (failingStore) MarkSent(context.Context, routing.Route, domain.UUID, time.Time) error {
+	return nil
+}
+
+func (failingStore) MarkFailed(context.Context, routing.Route, domain.UUID, uint16, time.Time, string, bool) error {
+	return nil
 }
 
 func newBlockingStore(targets int) *blockingStore {

@@ -10,10 +10,20 @@ import (
 
 const eventIDHeader = "event_id"
 
+// NewClient constructs a producer client that waits for all in-sync replicas
+// before Kafka acknowledges a record. Process configuration supplies brokers;
+// acknowledgement policy remains owned by this package.
+func NewClient(brokers []string) (*kgo.Client, error) {
+	return kgo.NewClient(
+		kgo.SeedBrokers(brokers...),
+		kgo.RequiredAcks(kgo.AllISRAcks()),
+	)
+}
+
 // SyncProducer is the franz-go boundary used by Publisher. ProduceSync returns
 // only after the broker has acknowledged the record or returned an error.
 type SyncProducer interface {
-	ProduceSync(context.Context, ...*kgo.Record) error
+	ProduceSync(context.Context, ...*kgo.Record) kgo.ProduceResults
 }
 
 // Publisher publishes redacted outbox events through franz-go.
@@ -34,5 +44,5 @@ func (p *Publisher) Publish(ctx context.Context, topic, key string, event domain
 		Value:   append([]byte(nil), event.Payload...),
 		Headers: []kgo.RecordHeader{{Key: eventIDHeader, Value: append([]byte(nil), event.EventID[:]...)}},
 	}
-	return p.client.ProduceSync(ctx, record)
+	return p.client.ProduceSync(ctx, record).FirstErr()
 }

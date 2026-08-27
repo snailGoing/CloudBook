@@ -105,37 +105,26 @@ func (r *Relay) Run(ctx context.Context) error {
 	}
 	workerCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	errs := make(chan error, 1)
+	var firstErr error
+	var recordErr sync.Once
 	var workers sync.WaitGroup
 	for _, target := range r.config.Targets {
 		workers.Add(1)
 		go func(target routing.Route) {
 			defer workers.Done()
 			if err := r.runTarget(workerCtx, target); err != nil && workerCtx.Err() == nil {
-				select {
-				case errs <- err:
+				recordErr.Do(func() {
+					firstErr = err
 					cancel()
-				case <-workerCtx.Done():
-				}
+				})
 			}
 		}(target)
 	}
-	done := make(chan struct{})
-	go func() {
-		workers.Wait()
-		close(done)
-	}()
-
-	select {
-	case <-ctx.Done():
-		<-done
-		return nil
-	case err := <-errs:
-		<-done
-		return err
-	case <-done:
+	workers.Wait()
+	if ctx.Err() != nil {
 		return nil
 	}
+	return firstErr
 }
 
 func (r *Relay) runTarget(ctx context.Context, target routing.Route) error {
