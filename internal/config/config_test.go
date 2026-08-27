@@ -158,6 +158,79 @@ func TestProcessLoadersRequireOnlyTheirDependencies(t *testing.T) {
 	}
 }
 
+func TestLoadAPIIgnoresMalformedRelaySettings(t *testing.T) {
+	t.Setenv("ENV", "test")
+	for _, test := range []struct {
+		name  string
+		key   string
+		value string
+	}{
+		{name: "Kafka brokers", key: "KAFKA_BROKERS", value: "broker-0:9092,,broker-1:9092"},
+		{name: "Relay lease", key: "RELAY_LEASE_DURATION", value: "never"},
+		{name: "Relay poll", key: "RELAY_POLL_INTERVAL", value: "never"},
+		{name: "Relay batch", key: "RELAY_BATCH_SIZE", value: "0"},
+		{name: "Relay retries", key: "RELAY_MAX_RETRIES", value: "65536"},
+		{name: "Relay initial backoff", key: "RELAY_INITIAL_BACKOFF", value: "never"},
+		{name: "Relay max backoff", key: "RELAY_MAX_BACKOFF", value: "never"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Setenv(test.key, test.value)
+			if _, err := config.LoadAPI(); err != nil {
+				t.Fatalf("LoadAPI() error = %v, want %s ignored", err, test.key)
+			}
+		})
+	}
+}
+
+func TestLoadRelayIgnoresMalformedAPISettings(t *testing.T) {
+	t.Setenv("ENV", "test")
+	for _, test := range []struct {
+		name  string
+		key   string
+		value string
+	}{
+		{name: "trusted headers", key: "DEV_TRUSTED_HEADERS", value: "sometimes"},
+		{name: "HTTP address", key: "HTTP_ADDR", value: " \t "},
+		{name: "slot map", key: "SLOT_MAP", value: "not-a-slot-map"},
+		{name: "Redis database", key: "REDIS_DB", value: "-1"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Setenv(test.key, test.value)
+			if _, err := config.LoadRelay(); err != nil {
+				t.Fatalf("LoadRelay() error = %v, want %s ignored", err, test.key)
+			}
+		})
+	}
+}
+
+func TestLoadMigrationIgnoresMalformedNonMigrationSettings(t *testing.T) {
+	t.Setenv("ENV", "test")
+	for _, test := range []struct {
+		name  string
+		key   string
+		value string
+	}{
+		{name: "trusted headers", key: "DEV_TRUSTED_HEADERS", value: "sometimes"},
+		{name: "HTTP address", key: "HTTP_ADDR", value: " \t "},
+		{name: "slot map", key: "SLOT_MAP", value: "not-a-slot-map"},
+		{name: "Redis database", key: "REDIS_DB", value: "-1"},
+		{name: "Kafka brokers", key: "KAFKA_BROKERS", value: "broker-0:9092,,broker-1:9092"},
+		{name: "Relay lease", key: "RELAY_LEASE_DURATION", value: "never"},
+		{name: "Relay poll", key: "RELAY_POLL_INTERVAL", value: "never"},
+		{name: "Relay batch", key: "RELAY_BATCH_SIZE", value: "0"},
+		{name: "Relay retries", key: "RELAY_MAX_RETRIES", value: "65536"},
+		{name: "Relay initial backoff", key: "RELAY_INITIAL_BACKOFF", value: "never"},
+		{name: "Relay max backoff", key: "RELAY_MAX_BACKOFF", value: "never"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Setenv(test.key, test.value)
+			if _, err := config.LoadMigration(); err != nil {
+				t.Fatalf("LoadMigration() error = %v, want %s ignored", err, test.key)
+			}
+		})
+	}
+}
+
 func TestLoadAllowsMissingMySQLDSNsOnlyInTestMode(t *testing.T) {
 	t.Setenv("ENV", "test")
 	t.Setenv("MYSQL_CLUSTER_0_DSN", "")
@@ -221,9 +294,18 @@ func TestLoadRejectsTrustedHeadersInProduction(t *testing.T) {
 	t.Setenv("MYSQL_CLUSTER_1_DSN", "user:pass@tcp(mysql-1:3306)/bookshelf")
 	t.Setenv("SLOT_MAP", alternatingSlots())
 	t.Setenv("DEV_TRUSTED_HEADERS", "true")
+	t.Setenv("REDIS_ADDR", "redis:6379")
+	t.Setenv("KAFKA_BROKERS", "kafka:9092")
 
-	if _, err := config.Load(); err == nil {
-		t.Fatal("Load() error = nil, want production trusted headers error")
+	for name, load := range map[string]func() (config.Config, error){
+		"full": config.Load,
+		"API":  config.LoadAPI,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := load(); err == nil || !strings.Contains(err.Error(), "DEV_TRUSTED_HEADERS") {
+				t.Fatalf("loader error = %v, want production trusted headers error", err)
+			}
+		})
 	}
 }
 

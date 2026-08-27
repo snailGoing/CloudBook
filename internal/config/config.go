@@ -43,76 +43,59 @@ type Config struct {
 // Load reads every shared setting and requires all service endpoints. It is
 // useful for validation tests; commands use their process-specific loaders.
 func Load() (Config, error) {
-	return load(requirements{redis: true, kafka: true})
+	cfg, err := loadCommon()
+	if err != nil {
+		return Config{}, err
+	}
+	if cfg, err = loadAPI(cfg); err != nil {
+		return Config{}, err
+	}
+	return loadRelay(cfg)
 }
 
 // LoadAPI loads API settings without making Kafka an API dependency.
 func LoadAPI() (Config, error) {
-	return load(requirements{redis: true})
+	cfg, err := loadCommon()
+	if err != nil {
+		return Config{}, err
+	}
+	return loadAPI(cfg)
 }
 
 // LoadRelay loads Relay settings without making Redis a Relay dependency.
 func LoadRelay() (Config, error) {
-	return load(requirements{kafka: true})
+	cfg, err := loadCommon()
+	if err != nil {
+		return Config{}, err
+	}
+	return loadRelay(cfg)
 }
 
 // LoadMigration loads only settings required to migrate the MySQL clusters.
 func LoadMigration() (Config, error) {
-	return load(requirements{})
+	return loadCommon()
 }
 
-type requirements struct {
-	redis bool
-	kafka bool
-}
-
-func load(required requirements) (Config, error) {
+func loadCommon() (Config, error) {
 	cfg := Config{
 		Environment:          valueOrDefault("ENV", "development"),
-		HTTPAddr:             valueOrDefault("HTTP_ADDR", ":8080"),
 		ClusterDSNs:          map[string]string{cluster0: os.Getenv("MYSQL_CLUSTER_0_DSN"), cluster1: os.Getenv("MYSQL_CLUSTER_1_DSN")},
 		MySQLMaxOpenConns:    40,
 		MySQLMaxIdleConns:    20,
 		MySQLConnMaxLifetime: 30 * time.Minute,
 		MySQLConnMaxIdleTime: 5 * time.Minute,
-		RedisAddr:            strings.TrimSpace(os.Getenv("REDIS_ADDR")),
-		RedisUsername:        strings.TrimSpace(os.Getenv("REDIS_USERNAME")),
-		RedisPassword:        os.Getenv("REDIS_PASSWORD"),
-		RelayLeaseDuration:   30 * time.Second,
-		RelayPollInterval:    time.Second,
-		RelayBatchSize:       100,
-		RelayMaxRetries:      5,
-		RelayInitialBackoff:  time.Second,
-		RelayMaxBackoff:      time.Minute,
 		ShutdownTimeout:      20 * time.Second,
 	}
 
-	var err error
-	if cfg.TrustedHeaders, err = boolValue("DEV_TRUSTED_HEADERS", false); err != nil {
-		return Config{}, err
-	}
-	if cfg.TrustedHeaders && cfg.Environment != "development" && cfg.Environment != "test" {
-		return Config{}, fmt.Errorf("DEV_TRUSTED_HEADERS can only be enabled in development or test mode")
-	}
 	if cfg.Environment != "test" {
 		for _, clusterID := range []string{cluster0, cluster1} {
 			if strings.TrimSpace(cfg.ClusterDSNs[clusterID]) == "" {
 				return Config{}, fmt.Errorf("MYSQL_CLUSTER_%s_DSN is required outside test mode", clusterID)
 			}
 		}
-		if required.redis && cfg.RedisAddr == "" {
-			return Config{}, fmt.Errorf("REDIS_ADDR is required outside test mode")
-		}
 	}
-	if cfg.KafkaBrokers, err = commaSeparatedValue("KAFKA_BROKERS", os.Getenv("KAFKA_BROKERS")); err != nil {
-		return Config{}, err
-	}
-	if cfg.Environment != "test" && required.kafka && len(cfg.KafkaBrokers) == 0 {
-		return Config{}, fmt.Errorf("KAFKA_BROKERS is required outside test mode")
-	}
-	if cfg.SlotMap, err = slotMapValue(os.Getenv("SLOT_MAP")); err != nil {
-		return Config{}, err
-	}
+
+	var err error
 	if cfg.MySQLMaxOpenConns, err = positiveIntValue("MYSQL_MAX_OPEN_CONNS", cfg.MySQLMaxOpenConns); err != nil {
 		return Config{}, err
 	}
@@ -128,8 +111,51 @@ func load(required requirements) (Config, error) {
 	if cfg.MySQLConnMaxIdleTime, err = positiveDurationValue("MYSQL_CONN_MAX_IDLE_TIME", cfg.MySQLConnMaxIdleTime); err != nil {
 		return Config{}, err
 	}
+	if cfg.ShutdownTimeout, err = positiveDurationValue("SHUTDOWN_TIMEOUT", cfg.ShutdownTimeout); err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
+}
+
+func loadAPI(cfg Config) (Config, error) {
+	cfg.HTTPAddr = valueOrDefault("HTTP_ADDR", ":8080")
+	cfg.RedisAddr = strings.TrimSpace(os.Getenv("REDIS_ADDR"))
+	cfg.RedisUsername = strings.TrimSpace(os.Getenv("REDIS_USERNAME"))
+	cfg.RedisPassword = os.Getenv("REDIS_PASSWORD")
+
+	var err error
+	if cfg.TrustedHeaders, err = boolValue("DEV_TRUSTED_HEADERS", false); err != nil {
+		return Config{}, err
+	}
+	if cfg.TrustedHeaders && cfg.Environment != "development" && cfg.Environment != "test" {
+		return Config{}, fmt.Errorf("DEV_TRUSTED_HEADERS can only be enabled in development or test mode")
+	}
+	if cfg.Environment != "test" && cfg.RedisAddr == "" {
+		return Config{}, fmt.Errorf("REDIS_ADDR is required outside test mode")
+	}
+	if cfg.SlotMap, err = slotMapValue(os.Getenv("SLOT_MAP")); err != nil {
+		return Config{}, err
+	}
 	if cfg.RedisDB, err = nonNegativeIntValue("REDIS_DB", 0); err != nil {
 		return Config{}, err
+	}
+	return cfg, nil
+}
+
+func loadRelay(cfg Config) (Config, error) {
+	cfg.RelayLeaseDuration = 30 * time.Second
+	cfg.RelayPollInterval = time.Second
+	cfg.RelayBatchSize = 100
+	cfg.RelayMaxRetries = 5
+	cfg.RelayInitialBackoff = time.Second
+	cfg.RelayMaxBackoff = time.Minute
+
+	var err error
+	if cfg.KafkaBrokers, err = commaSeparatedValue("KAFKA_BROKERS", os.Getenv("KAFKA_BROKERS")); err != nil {
+		return Config{}, err
+	}
+	if cfg.Environment != "test" && len(cfg.KafkaBrokers) == 0 {
+		return Config{}, fmt.Errorf("KAFKA_BROKERS is required outside test mode")
 	}
 	if cfg.RelayLeaseDuration, err = positiveDurationValue("RELAY_LEASE_DURATION", cfg.RelayLeaseDuration); err != nil {
 		return Config{}, err
@@ -152,10 +178,6 @@ func load(required requirements) (Config, error) {
 	if cfg.RelayMaxBackoff < cfg.RelayInitialBackoff {
 		return Config{}, fmt.Errorf("RELAY_MAX_BACKOFF must not be shorter than RELAY_INITIAL_BACKOFF")
 	}
-	if cfg.ShutdownTimeout, err = positiveDurationValue("SHUTDOWN_TIMEOUT", cfg.ShutdownTimeout); err != nil {
-		return Config{}, err
-	}
-
 	return cfg, nil
 }
 
