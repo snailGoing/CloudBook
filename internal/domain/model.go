@@ -8,6 +8,11 @@ var (
 	ErrInvalidDeviceID      = errors.New("invalid device ID")
 	ErrDuplicateOperationID = errors.New("duplicate operation ID")
 	ErrInvalidTimestamp     = errors.New("invalid timestamp")
+	ErrSyncSessionExpired   = errors.New("sync session expired")
+	ErrSyncSessionForbidden = errors.New("sync session forbidden")
+	ErrSyncSessionCorrupted = errors.New("sync session corrupted")
+	ErrPageOutOfOrder       = errors.New("page out of order")
+	ErrSyncResultTooLarge   = errors.New("sync result too large")
 )
 
 // OperationType identifies the part of a bookshelf state an upload item changes.
@@ -143,4 +148,28 @@ type PullProjection struct {
 	Mode          SyncMode
 	TargetVersion uint64
 	States        []BookState
+}
+
+// Identity identifies the authenticated user and device that own a sync
+// session. The transport layer validates its values before calling storage.
+type Identity struct {
+	UserID   uint64
+	DeviceID string
+}
+
+// PullPagePayload is the immutable data encoded into each Redis session page.
+type PullPagePayload struct {
+	Mode  SyncMode
+	Items []BookState
+}
+
+// PullPage is one client-visible part of a pull projection. CacheVersion is
+// present only on the final page, where the client can safely commit it.
+type PullPage struct {
+	SyncID       string
+	Page         int
+	Mode         SyncMode
+	Items        []BookState
+	NextPage     *int
+	CacheVersion *uint64
 }
