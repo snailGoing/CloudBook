@@ -6,6 +6,7 @@ import (
 	"database/sql/driver"
 	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -59,6 +60,49 @@ func TestUploadCommitsStateVersionAndOneRedactedOutbox(t *testing.T) {
 	}
 	if got.CacheVersion != 9 || len(got.Results) != 1 || got.Results[0].Status != domain.AppliedClientWins {
 		t.Fatalf("Upload() = %#v, want applied result at version 9", got)
+	}
+}
+
+func TestUploadRemovePersistsExactFullStateWhilePreservingHistory(t *testing.T) {
+	db, mock := newMockDB(t)
+	upload := normalizedUploadRemove(8, 7)
+	capturedEventID := &uuidV7Capture{}
+	mock.ExpectBegin()
+	mock.ExpectQuery(lockClockQuery).
+		WithArgs(uint16(17), uint64(9)).
+		WillReturnRows(versionRows(8))
+	mock.ExpectQuery(uploadReadBase+`\(\?\)\s+ORDER BY book_id ASC`).
+		WithArgs(uint16(17), uint64(9), uint64(7)).
+		WillReturnRows(bookStateRows()).
+		RowsWillBeClosed()
+	mock.ExpectExec(stateUpsertPattern(1)).
+		WithArgs(
+			uint16(17), uint64(9), uint64(7), "Book", "Author", "https://example.test/cover", uint8(0),
+			time.UnixMilli(100).UTC(), time.UnixMilli(4_000).UTC(), time.UnixMilli(300).UTC(),
+			uint64(11), uint32(12), uint64(13), "anchor", uint32(14), uint16(1_500), uint8(2), int64(4_000),
+			mustUUIDBytes(t, uploadDeviceID), uint64(9),
+		).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(clockCAS).
+		WithArgs(uint64(9), uint16(17), uint64(9), uint64(8)).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectExec(outboxInsertPattern()).
+		WithArgs(
+			capturedEventID,
+			uint16(17), uint64(9), uint64(9), capturedEventID,
+			mustUUIDBytes(t, uploadDeviceID),
+			`{"cache_version":9,"changes":[{"book_id":"7","type":"REMOVE"}]}`,
+			uint8(0), uint16(0), time.UnixMilli(5_000).UTC(), time.UnixMilli(5_000).UTC(),
+		).
+		WillReturnResult(sqlmock.NewResult(0, 1))
+	mock.ExpectCommit()
+
+	got, err := mysqlstore.NewRepository().Upload(context.Background(), uploadRoute(db), 9, upload)
+	if err != nil {
+		t.Fatalf("Upload() error = %v", err)
+	}
+	if got.CacheVersion != 9 || len(got.Results) != 1 || got.Results[0].Status != domain.AppliedClientWins {
+		t.Fatalf("Upload() = %#v, want history-preserving REMOVE applied at version 9", got)
 	}
 }
 
@@ -285,8 +329,11 @@ func uploadRoute(db *sql.DB) routing.Route {
 }
 
 func stateUpsertPattern(rowCount int) string {
-	row := `\(` + strings.TrimSuffix(strings.Repeat(`\?,`, 20), `,`) + `,UTC_TIMESTAMP\(3\)\)`
-	return `INSERT INTO ` + "`user_book_state_042`" + ` .* VALUES\s+` + strings.TrimSuffix(strings.Repeat(row+`,\s*`, rowCount), `,\s*`) + `\s+ON DUPLICATE KEY UPDATE`
+	const columns = `slot_id,user_id,book_id,book_name,author,cover_uri,shelf_status,added_at,removed_at,last_read_at,chapter_id,chapter_order,content_version,anchor_id,anchor_offset,percent_bp,last_op_type,last_changed_at_ms,last_device_id,last_change_ver,updated_at`
+	const assignments = `book_name=VALUES(book_name),author=VALUES(author),cover_uri=VALUES(cover_uri),shelf_status=VALUES(shelf_status),added_at=VALUES(added_at),removed_at=VALUES(removed_at),last_read_at=VALUES(last_read_at),chapter_id=VALUES(chapter_id),chapter_order=VALUES(chapter_order),content_version=VALUES(content_version),anchor_id=VALUES(anchor_id),anchor_offset=VALUES(anchor_offset),percent_bp=VALUES(percent_bp),last_op_type=VALUES(last_op_type),last_changed_at_ms=VALUES(last_changed_at_ms),last_device_id=VALUES(last_device_id),last_change_ver=VALUES(last_change_ver),updated_at=VALUES(updated_at)`
+	row := `(` + strings.TrimSuffix(strings.Repeat(`?,`, 20), `,`) + `,UTC_TIMESTAMP(3))`
+	statement := `INSERT INTO ` + "`user_book_state_042`" + ` (` + columns + `) VALUES ` + strings.TrimSuffix(strings.Repeat(row+`,`, rowCount), `,`) + ` ON DUPLICATE KEY UPDATE ` + assignments
+	return regexp.QuoteMeta(statement)
 }
 
 func placeholdersPattern(count int) string {

@@ -5,6 +5,8 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"fmt"
+	"math"
+	"strconv"
 
 	"github.com/snailGoing/CloudBook/internal/domain"
 	"github.com/snailGoing/CloudBook/internal/routing"
@@ -136,8 +138,8 @@ func scanBookState(rows *sql.Rows) (domain.BookState, error) {
 		state                                   domain.BookState
 		coverURI, anchorID                      sql.NullString
 		addedAt, removedAt, lastReadAt          sql.NullTime
-		chapterID, chapterOrder, contentVersion sql.NullInt64
-		anchorOffset                            sql.NullInt64
+		chapterID, chapterOrder, contentVersion nullableUint64
+		anchorOffset                            nullableUint64
 		shelfStatus, lastOpType                 uint8
 		percentBP                               uint16
 		lastDeviceID                            []byte
@@ -166,16 +168,78 @@ func scanBookState(rows *sql.Rows) (domain.BookState, error) {
 	state.LastReadAtMS = unixMilli(lastReadAt)
 	state.HasProgress = chapterID.Valid
 	if chapterID.Valid {
-		state.ChapterID = uint64(chapterID.Int64)
-		state.ChapterOrder = uint32(chapterOrder.Int64)
-		state.ContentVersion = uint64(contentVersion.Int64)
+		if !chapterOrder.Valid || !contentVersion.Valid || !anchorID.Valid || !anchorOffset.Valid {
+			return domain.BookState{}, fmt.Errorf("incomplete persisted progress")
+		}
+		if chapterOrder.Uint64 > math.MaxUint32 {
+			return domain.BookState{}, fmt.Errorf("chapter order %d exceeds uint32", chapterOrder.Uint64)
+		}
+		if anchorOffset.Uint64 > math.MaxUint32 {
+			return domain.BookState{}, fmt.Errorf("anchor offset %d exceeds uint32", anchorOffset.Uint64)
+		}
+		state.ChapterID = chapterID.Uint64
+		state.ChapterOrder = uint32(chapterOrder.Uint64)
+		state.ContentVersion = contentVersion.Uint64
 		state.AnchorID = anchorID.String
-		state.AnchorOffset = uint32(anchorOffset.Int64)
+		state.AnchorOffset = uint32(anchorOffset.Uint64)
 	}
 	state.PercentBP = uint16(percentBP)
 	state.LastOpType = operation
 	state.LastDeviceID = deviceID
 	return state, nil
+}
+
+type nullableUint64 struct {
+	Uint64 uint64
+	Valid  bool
+}
+
+func (value *nullableUint64) Scan(source any) error {
+	value.Uint64 = 0
+	value.Valid = false
+	switch source := source.(type) {
+	case nil:
+		return nil
+	case int64:
+		if source < 0 {
+			return fmt.Errorf("cannot scan negative %d as uint64", source)
+		}
+		value.Uint64 = uint64(source)
+	case uint64:
+		value.Uint64 = source
+	case []byte:
+		parsed, err := parseCanonicalUint64(string(source))
+		if err != nil {
+			return err
+		}
+		value.Uint64 = parsed
+	case string:
+		parsed, err := parseCanonicalUint64(source)
+		if err != nil {
+			return err
+		}
+		value.Uint64 = parsed
+	default:
+		return fmt.Errorf("cannot scan %T as uint64", source)
+	}
+	value.Valid = true
+	return nil
+}
+
+func parseCanonicalUint64(value string) (uint64, error) {
+	if value == "" || (len(value) > 1 && value[0] == '0') {
+		return 0, fmt.Errorf("invalid canonical uint64 %q", value)
+	}
+	for _, character := range value {
+		if character < '0' || character > '9' {
+			return 0, fmt.Errorf("invalid canonical uint64 %q", value)
+		}
+	}
+	parsed, err := strconv.ParseUint(value, 10, 64)
+	if err != nil {
+		return 0, fmt.Errorf("invalid canonical uint64 %q: %w", value, err)
+	}
+	return parsed, nil
 }
 
 func unixMilli(value sql.NullTime) int64 {

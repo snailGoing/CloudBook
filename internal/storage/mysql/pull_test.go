@@ -4,7 +4,9 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"math"
 	"regexp"
+	"strings"
 	"testing"
 	"time"
 
@@ -110,6 +112,76 @@ func TestLoadPullFullProjectionExcludesTombstonesAndMaterializesState(t *testing
 	state := got.States[0]
 	if state.BookID != 7 || !state.OnShelf || !state.HasProgress || state.LastOpType != domain.UpdateProgress || state.LastDeviceID != "00112233-4455-6677-8899-aabbccddeeff" {
 		t.Fatalf("LoadPull() state = %#v, want materialized book state", state)
+	}
+}
+
+func TestLoadPullScansMaximumUnsignedNullableStateValues(t *testing.T) {
+	db, mock := newMockDB(t)
+	rows := sqlmock.NewRows([]string{
+		"book_id", "book_name", "author", "cover_uri", "shelf_status", "added_at", "removed_at", "last_read_at",
+		"chapter_id", "chapter_order", "content_version", "anchor_id", "anchor_offset", "percent_bp", "last_op_type",
+		"last_changed_at_ms", "last_device_id", "last_change_ver",
+	}).AddRow(
+		uint64(7), "Book", "Author", nil, uint8(1), nil, nil, time.UnixMilli(300),
+		[]byte("18446744073709551615"), []byte("4294967295"), []byte("18446744073709551615"), "anchor", []byte("4294967295"), uint16(10_000), uint8(3), int64(400),
+		mustUUIDBytes(t, "00112233-4455-6677-8899-aabbccddeeff"), uint64(4),
+	)
+	mock.ExpectBegin()
+	mock.ExpectQuery(clockQuery).WithArgs(uint16(17), uint64(9)).WillReturnRows(clockRows(4, 1))
+	mock.ExpectQuery(fullStateQuery).
+		WithArgs(uint16(17), uint64(9), uint8(1)).
+		WillReturnRows(rows).
+		RowsWillBeClosed()
+	mock.ExpectCommit()
+
+	got, err := mysql.NewRepository().LoadPull(context.Background(), testRouteWithWriter(db), 9, nil)
+	if err != nil {
+		t.Fatalf("LoadPull() error = %v", err)
+	}
+	if len(got.States) != 1 {
+		t.Fatalf("LoadPull() states = %#v, want one state", got.States)
+	}
+	state := got.States[0]
+	if !state.HasProgress || state.ChapterID != math.MaxUint64 || state.ContentVersion != math.MaxUint64 || state.ChapterOrder != math.MaxUint32 || state.AnchorOffset != math.MaxUint32 {
+		t.Fatalf("LoadPull() unsigned state = %#v, want maximum v7 unsigned values", state)
+	}
+}
+
+func TestLoadPullRejectsUint32ProgressFieldsAboveRange(t *testing.T) {
+	tests := []struct {
+		name         string
+		chapterOrder []byte
+		anchorOffset []byte
+		wantError    string
+	}{
+		{name: "chapter order", chapterOrder: []byte("4294967296"), anchorOffset: []byte("14"), wantError: "chapter order"},
+		{name: "anchor offset", chapterOrder: []byte("12"), anchorOffset: []byte("4294967296"), wantError: "anchor offset"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			db, mock := newMockDB(t)
+			rows := sqlmock.NewRows([]string{
+				"book_id", "book_name", "author", "cover_uri", "shelf_status", "added_at", "removed_at", "last_read_at",
+				"chapter_id", "chapter_order", "content_version", "anchor_id", "anchor_offset", "percent_bp", "last_op_type",
+				"last_changed_at_ms", "last_device_id", "last_change_ver",
+			}).AddRow(
+				uint64(7), "Book", "Author", nil, uint8(1), nil, nil, nil,
+				[]byte("11"), tt.chapterOrder, []byte("13"), "anchor", tt.anchorOffset, uint16(1_500), uint8(3), int64(400),
+				mustUUIDBytes(t, "00112233-4455-6677-8899-aabbccddeeff"), uint64(4),
+			)
+			mock.ExpectBegin()
+			mock.ExpectQuery(clockQuery).WithArgs(uint16(17), uint64(9)).WillReturnRows(clockRows(4, 1))
+			mock.ExpectQuery(fullStateQuery).
+				WithArgs(uint16(17), uint64(9), uint8(1)).
+				WillReturnRows(rows).
+				RowsWillBeClosed()
+			mock.ExpectRollback()
+
+			_, err := mysql.NewRepository().LoadPull(context.Background(), testRouteWithWriter(db), 9, nil)
+			if err == nil || !strings.Contains(err.Error(), tt.wantError) {
+				t.Fatalf("LoadPull() error = %v, want %q range failure", err, tt.wantError)
+			}
+		})
 	}
 }
 
