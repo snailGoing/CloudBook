@@ -12,6 +12,7 @@ import (
 
 	"github.com/snailGoing/CloudBook/internal/domain"
 	"github.com/snailGoing/CloudBook/internal/observability"
+	"github.com/snailGoing/CloudBook/internal/routing"
 	shelfsync "github.com/snailGoing/CloudBook/internal/sync"
 	"github.com/snailGoing/CloudBook/internal/transport/httpapi"
 )
@@ -71,6 +72,27 @@ func TestUpdateRejectsBodyDeviceMismatch(t *testing.T) {
 	}
 }
 
+func TestIdentityValidationSeparatesInvalidBodiesFromInvalidAuthentication(t *testing.T) {
+	t.Parallel()
+	service := &fakeService{}
+	handler := httpapi.NewHandler(service, httpapi.NewTrustedHeaderIdentityProvider(), observability.NewMetrics())
+	for _, body := range []string{
+		`{}`,
+		`{"device_id":null,"client_now_ms":6000,"items":[{"op_id":"00112233-4455-4677-8899-aabbccddeeff","book_id":"7","type":"REMOVE","changed_at_ms":5000}]}`,
+		`{"device_id":"not-a-uuid","client_now_ms":6000,"items":[{"op_id":"00112233-4455-4677-8899-aabbccddeeff","book_id":"7","type":"REMOVE","changed_at_ms":5000}]}`,
+	} {
+		assertError(t, serve(handler, authenticatedRequest(http.MethodPost, "/api/v1/shelf/update?cache_ver=0", strings.NewReader(body))), http.StatusBadRequest, "INVALID_REQUEST")
+	}
+	for header, value := range map[string]string{"X-User-ID": "not-a-decimal-id", "X-Device-ID": "not-a-uuid"} {
+		badIdentity := authenticatedRequest(http.MethodGet, "/api/v1/shelf/list?page=1&limit=1", nil)
+		badIdentity.Header.Set(header, value)
+		assertError(t, serve(handler, badIdentity), http.StatusUnauthorized, "UNAUTHORIZED")
+	}
+	if service.uploadCalled {
+		t.Fatal("invalid body identity reached the sync service")
+	}
+}
+
 func TestUpdateRejectsUnknownFieldsAndBodyOverLimit(t *testing.T) {
 	t.Parallel()
 	service := &fakeService{}
@@ -95,8 +117,10 @@ func TestUpdateReturnsItemResultsAndErrorStatusMatrix(t *testing.T) {
 	}{
 		{name: "stale version", err: domain.ErrCacheVersionStale, status: http.StatusConflict, code: "CACHE_VER_STALE"},
 		{name: "sync busy", err: domain.ErrSyncBusy, status: http.StatusConflict, code: "SYNC_BUSY"},
+		{name: "session forbidden", err: domain.ErrSyncSessionForbidden, status: http.StatusForbidden, code: "SYNC_SESSION_FORBIDDEN"},
 		{name: "out of order", err: domain.ErrPageOutOfOrder, status: http.StatusConflict, code: "PAGE_OUT_OF_ORDER"},
 		{name: "expired", err: domain.ErrSyncSessionExpired, status: http.StatusGone, code: "SYNC_SESSION_EXPIRED"},
+		{name: "corrupted", err: domain.ErrSyncSessionCorrupted, status: http.StatusInternalServerError, code: "SYNC_SESSION_CORRUPTED"},
 		{name: "result too large", err: domain.ErrSyncResultTooLarge, status: http.StatusRequestEntityTooLarge, code: "SYNC_RESULT_TOO_LARGE"},
 		{name: "commit unknown", err: domain.ErrCommitUnknown, status: http.StatusServiceUnavailable, code: "COMMIT_UNKNOWN"},
 		{name: "temporary", err: shelfsync.Temporary(errors.New("database unavailable")), status: http.StatusServiceUnavailable, code: "TEMPORARY_UNAVAILABLE"},
@@ -122,6 +146,12 @@ func TestUpdateReturnsItemResultsAndErrorStatusMatrix(t *testing.T) {
 	if body["cache_ver"] != "9" || len(body["item_results"].([]any)) != 2 {
 		t.Fatalf("POST update body = %#v, want item results at version 9", body)
 	}
+	results := body["item_results"].([]any)
+	first := results[0].(map[string]any)
+	second := results[1].(map[string]any)
+	if first["op_id"] != "00112233-4455-4677-8899-aabbccddeeff" || first["status"] != "INVALID_TIMESTAMP" || second["op_id"] != "10112233-4455-4677-8899-aabbccddeeff" || second["status"] != "INVALID_POSITION" {
+		t.Fatalf("POST update item results = %#v, want exact operation IDs and statuses", results)
+	}
 	if !service.uploadCalled || service.uploadRequest.CacheVersion != 8 || service.uploadRequest.Items[0].BookID != 7 {
 		t.Fatalf("POST update service request = %#v, want decimal cache and book IDs parsed", service.uploadRequest)
 	}
@@ -145,15 +175,107 @@ func TestIdentityHealthReadinessAndMetrics(t *testing.T) {
 	}
 }
 
-func TestPullSessionFailureRecordsRedisErrorMetric(t *testing.T) {
+func TestStorageFailuresBecomeUnavailableAndOnlyRedisIncrementsRedisMetric(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name           string
+		service        *shelfsync.Service
+		wantRedisError string
+	}{
+		{
+			name:           "mysql",
+			service:        shelfsync.NewService(boundaryRouter{}, &boundaryRepository{loadErr: errors.New("writer reset")}, &boundarySessions{}),
+			wantRedisError: "bookshelf_pull_redis_errors_total 0",
+		},
+		{
+			name:           "redis create",
+			service:        shelfsync.NewService(boundaryRouter{}, &boundaryRepository{projection: domain.PullProjection{Mode: domain.SyncFull, TargetVersion: 2, States: []domain.BookState{{BookID: 1}, {BookID: 2}}}}, &boundarySessions{createErr: errors.New("session store down")}),
+			wantRedisError: "bookshelf_pull_redis_errors_total 1",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			metrics := observability.NewMetrics()
+			handler := httpapi.NewHandler(test.service, httpapi.NewTrustedHeaderIdentityProvider(), metrics)
+			assertError(t, serve(handler, authenticatedRequest(http.MethodGet, "/api/v1/shelf/list?page=1&limit=1", nil)), http.StatusServiceUnavailable, "TEMPORARY_UNAVAILABLE")
+			metricsResponse := serve(handler, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+			if !strings.Contains(metricsResponse.Body.String(), test.wantRedisError) {
+				t.Fatalf("GET metrics = %q, want %q", metricsResponse.Body.String(), test.wantRedisError)
+			}
+		})
+	}
+}
+
+func TestUnknownRoutesAndMethodsReturnJSONMetadataAndStableMetrics(t *testing.T) {
 	t.Parallel()
 	metrics := observability.NewMetrics()
-	handler := httpapi.NewHandler(&fakeService{pullErr: errors.New("redis unavailable")}, httpapi.NewTrustedHeaderIdentityProvider(), metrics)
-	syncID := "00112233445566778899aabbccddeeff"
-	assertError(t, serve(handler, authenticatedRequest(http.MethodGet, "/api/v1/shelf/list?sync_id="+syncID+"&page=2", nil)), http.StatusInternalServerError, "INTERNAL")
+	handler := httpapi.NewHandler(&fakeService{}, httpapi.NewTrustedHeaderIdentityProvider(), metrics)
+	assertError(t, serve(handler, httptest.NewRequest(http.MethodGet, "/api/v1/unknown", nil)), http.StatusNotFound, "NOT_FOUND")
+	assertError(t, serve(handler, httptest.NewRequest(http.MethodPost, "/api/v1/shelf/list?page=1&limit=1", nil)), http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED")
 	metricsResponse := serve(handler, httptest.NewRequest(http.MethodGet, "/metrics", nil))
-	if !strings.Contains(metricsResponse.Body.String(), "bookshelf_pull_redis_errors_total 1") {
-		t.Fatalf("GET metrics = %q, want one Redis session error", metricsResponse.Body.String())
+	for _, expected := range []string{
+		`bookshelf_http_requests_total{code="NOT_FOUND",method="GET",route="not_found",status="404"} 1`,
+		`bookshelf_http_requests_total{code="METHOD_NOT_ALLOWED",method="POST",route="shelf_list",status="405"} 1`,
+	} {
+		if !strings.Contains(metricsResponse.Body.String(), expected) {
+			t.Fatalf("GET metrics = %q, want %q", metricsResponse.Body.String(), expected)
+		}
+	}
+}
+
+func TestUpdateEnforcesBatchBoundsAndExportsUploadMetrics(t *testing.T) {
+	t.Parallel()
+	metrics := observability.NewMetrics()
+	service := &fakeService{upload: domain.UploadOutcome{CacheVersion: 9, Results: []domain.ItemResult{
+		{OpID: "00112233-4455-4677-8899-aabbccddeeff", Status: domain.AppliedClientWins},
+		{OpID: "10112233-4455-4677-8899-aabbccddeeff", Status: domain.AppliedClientWins},
+	}}}
+	handler := httpapi.NewHandler(service, httpapi.NewTrustedHeaderIdentityProvider(), metrics)
+	assertError(t, serve(handler, authenticatedRequest(http.MethodPost, "/api/v1/shelf/update?cache_ver=8", strings.NewReader(uploadJSON(0)))), http.StatusBadRequest, "INVALID_REQUEST")
+	assertError(t, serve(handler, authenticatedRequest(http.MethodPost, "/api/v1/shelf/update?cache_ver=8", strings.NewReader(uploadJSON(201)))), http.StatusRequestEntityTooLarge, "BATCH_TOO_LARGE")
+	response := serve(handler, authenticatedRequest(http.MethodPost, "/api/v1/shelf/update?cache_ver=8", strings.NewReader(uploadJSON(200))))
+	if response.Code != http.StatusOK {
+		t.Fatalf("POST update with 200 items status = %d body = %s, want 200", response.Code, response.Body.String())
+	}
+	service.uploadErr = domain.ErrCacheVersionStale
+	assertError(t, serve(handler, authenticatedRequest(http.MethodPost, "/api/v1/shelf/update?cache_ver=8", strings.NewReader(uploadJSON(1)))), http.StatusConflict, "CACHE_VER_STALE")
+	service.uploadErr = domain.ErrSyncBusy
+	assertError(t, serve(handler, authenticatedRequest(http.MethodPost, "/api/v1/shelf/update?cache_ver=8", strings.NewReader(uploadJSON(1)))), http.StatusConflict, "SYNC_BUSY")
+	metricsResponse := serve(handler, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	for _, expected := range []string{
+		"bookshelf_upload_batch_items_sum 200",
+		"bookshelf_upload_changes_total 2",
+		"bookshelf_upload_version_conflicts_total 1",
+		"bookshelf_upload_lock_conflicts_total 1",
+	} {
+		if !strings.Contains(metricsResponse.Body.String(), expected) {
+			t.Fatalf("GET metrics = %q, want %q", metricsResponse.Body.String(), expected)
+		}
+	}
+}
+
+func TestExpectedSessionErrorsKeepStableResponsesWithoutRedisErrorMetrics(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name   string
+		err    error
+		status int
+		code   string
+	}{
+		{name: "forbidden", err: domain.ErrSyncSessionForbidden, status: http.StatusForbidden, code: "SYNC_SESSION_FORBIDDEN"},
+		{name: "expired", err: domain.ErrSyncSessionExpired, status: http.StatusGone, code: "SYNC_SESSION_EXPIRED"},
+		{name: "out of order", err: domain.ErrPageOutOfOrder, status: http.StatusConflict, code: "PAGE_OUT_OF_ORDER"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			metrics := observability.NewMetrics()
+			service := shelfsync.NewService(boundaryRouter{}, &boundaryRepository{}, &boundarySessions{nextErr: test.err})
+			handler := httpapi.NewHandler(service, httpapi.NewTrustedHeaderIdentityProvider(), metrics)
+			syncID := "00112233445566778899aabbccddeeff"
+			assertError(t, serve(handler, authenticatedRequest(http.MethodGet, "/api/v1/shelf/list?sync_id="+syncID+"&page=2", nil)), test.status, test.code)
+			metricsResponse := serve(handler, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+			if !strings.Contains(metricsResponse.Body.String(), "bookshelf_pull_redis_errors_total 0") {
+				t.Fatalf("GET metrics = %q, want no Redis infrastructure error", metricsResponse.Body.String())
+			}
+		})
 	}
 }
 
@@ -221,3 +343,48 @@ func number(value any) float64 {
 }
 
 func uint64Pointer(value uint64) *uint64 { return &value }
+
+func uploadJSON(items int) string {
+	var body strings.Builder
+	body.WriteString(`{"device_id":"00112233-4455-4677-8899-aabbccddeeff","client_now_ms":6000,"items":[`)
+	for index := 0; index < items; index++ {
+		if index > 0 {
+			body.WriteByte(',')
+		}
+		body.WriteString(`{"op_id":"00112233-4455-4677-8899-aabbccddeeff","book_id":"7","type":"REMOVE","changed_at_ms":5000}`)
+	}
+	body.WriteString(`]}`)
+	return body.String()
+}
+
+type boundaryRouter struct{}
+
+func (boundaryRouter) Route(uint64) routing.Route { return routing.Route{ClusterID: "0", SlotID: 1} }
+
+type boundaryRepository struct {
+	projection domain.PullProjection
+	loadErr    error
+}
+
+func (*boundaryRepository) EnsureAccount(context.Context, routing.Route, uint64) error { return nil }
+
+func (repository *boundaryRepository) LoadPull(context.Context, routing.Route, uint64, *uint64) (domain.PullProjection, error) {
+	return repository.projection, repository.loadErr
+}
+
+func (*boundaryRepository) Upload(context.Context, routing.Route, uint64, domain.NormalizedUpload) (domain.UploadOutcome, error) {
+	return domain.UploadOutcome{}, nil
+}
+
+type boundarySessions struct {
+	createErr error
+	nextErr   error
+}
+
+func (sessions *boundarySessions) Create(context.Context, domain.Identity, domain.PullProjection, int) (domain.PullPage, error) {
+	return domain.PullPage{}, sessions.createErr
+}
+
+func (sessions *boundarySessions) Next(context.Context, domain.Identity, string, int) (domain.PullPage, error) {
+	return domain.PullPage{}, sessions.nextErr
+}

@@ -15,12 +15,15 @@ type apiError struct {
 }
 
 func classifyError(err error) apiError {
+	if _, categorized := shelfsync.StorageSource(err); categorized {
+		return apiError{status: http.StatusServiceUnavailable, code: "TEMPORARY_UNAVAILABLE"}
+	}
 	switch {
 	case err == nil:
 		return apiError{status: http.StatusOK, code: "OK"}
-	case errors.Is(err, ErrMissingIdentity):
+	case errors.Is(err, ErrMissingIdentity), errors.Is(err, ErrMalformedIdentity):
 		return apiError{status: http.StatusUnauthorized, code: "UNAUTHORIZED"}
-	case errors.Is(err, ErrMalformedIdentity), errors.Is(err, shelfsync.ErrInvalidPullRequest), errors.Is(err, domain.ErrInvalidUpload), errors.Is(err, domain.ErrInvalidDeviceID), errors.Is(err, domain.ErrDuplicateOperationID):
+	case errors.Is(err, shelfsync.ErrInvalidPullRequest), errors.Is(err, domain.ErrInvalidUpload), errors.Is(err, domain.ErrInvalidDeviceID), errors.Is(err, domain.ErrDuplicateOperationID):
 		return apiError{status: http.StatusBadRequest, code: "INVALID_REQUEST"}
 	case errors.Is(err, domain.ErrSyncSessionForbidden):
 		return apiError{status: http.StatusForbidden, code: "SYNC_SESSION_FORBIDDEN"}

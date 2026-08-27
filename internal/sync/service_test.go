@@ -138,6 +138,60 @@ func TestPullRejectsMalformedFirstAndNextPageRequests(t *testing.T) {
 	}
 }
 
+func TestServiceClassifiesOnlyInfrastructureFailuresByStorageBoundary(t *testing.T) {
+	t.Parallel()
+	mysqlFailure := errors.New("writer connection reset")
+	redisFailure := errors.New("session store unavailable")
+	for _, test := range []struct {
+		name    string
+		service *shelfsync.Service
+		request shelfsync.PullRequest
+		want    shelfsync.InfrastructureSource
+		cause   error
+	}{
+		{
+			name:    "mysql pull",
+			service: shelfsync.NewService(&fakeRouter{route: serviceRoute}, &fakeRepository{loadErr: mysqlFailure}, &fakeSessions{}),
+			request: shelfsync.PullRequest{Page: 1, Limit: 1},
+			want:    shelfsync.MySQL,
+			cause:   mysqlFailure,
+		},
+		{
+			name:    "redis session creation",
+			service: shelfsync.NewService(&fakeRouter{route: serviceRoute}, &fakeRepository{projection: projection(2, 1)}, &fakeSessions{createErr: redisFailure}),
+			request: shelfsync.PullRequest{Page: 1, Limit: 1},
+			want:    shelfsync.Redis,
+			cause:   redisFailure,
+		},
+		{
+			name:    "redis next page",
+			service: shelfsync.NewService(&fakeRouter{route: serviceRoute}, &fakeRepository{}, &fakeSessions{nextErr: redisFailure}),
+			request: shelfsync.PullRequest{SyncID: "aabb", Page: 2},
+			want:    shelfsync.Redis,
+			cause:   redisFailure,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			_, err := test.service.Pull(context.Background(), serviceIdentity, test.request)
+			if !errors.Is(err, test.cause) {
+				t.Fatalf("Pull() error = %v, want wrapped cause %v", err, test.cause)
+			}
+			if got, ok := shelfsync.StorageSource(err); !ok || got != test.want {
+				t.Fatalf("Pull() storage source = %q, %t, want %q, true", got, ok, test.want)
+			}
+		})
+	}
+
+	service := shelfsync.NewService(&fakeRouter{route: serviceRoute}, &fakeRepository{}, &fakeSessions{nextErr: domain.ErrSyncSessionExpired})
+	_, err := service.Pull(context.Background(), serviceIdentity, shelfsync.PullRequest{SyncID: "aabb", Page: 2})
+	if !errors.Is(err, domain.ErrSyncSessionExpired) {
+		t.Fatalf("Pull() error = %v, want stable expired-session error", err)
+	}
+	if source, ok := shelfsync.StorageSource(err); ok {
+		t.Fatalf("Pull() storage source = %q, want no infrastructure category for a domain error", source)
+	}
+}
+
 type fakeRouter struct {
 	route routing.Route
 	calls []string
@@ -152,6 +206,9 @@ type fakeRepository struct {
 	projection   domain.PullProjection
 	uploadResult domain.UploadOutcome
 	err          error
+	ensureErr    error
+	loadErr      error
+	uploadErr    error
 	calls        []string
 	ensureUser   uint64
 	loadUser     uint64
@@ -164,6 +221,9 @@ type fakeRepository struct {
 func (r *fakeRepository) EnsureAccount(_ context.Context, _ routing.Route, userID uint64) error {
 	r.calls = append(r.calls, "ensure")
 	r.ensureUser = userID
+	if r.ensureErr != nil {
+		return r.ensureErr
+	}
 	return r.err
 }
 
@@ -171,6 +231,9 @@ func (r *fakeRepository) LoadPull(_ context.Context, _ routing.Route, userID uin
 	r.calls = append(r.calls, "load")
 	r.loadUser = userID
 	r.loadVersion = version
+	if r.loadErr != nil {
+		return r.projection, r.loadErr
+	}
 	return r.projection, r.err
 }
 
@@ -179,6 +242,9 @@ func (r *fakeRepository) Upload(_ context.Context, route routing.Route, userID u
 	r.uploadRoute = route
 	r.uploadUser = userID
 	r.upload = upload
+	if r.uploadErr != nil {
+		return r.uploadResult, r.uploadErr
+	}
 	return r.uploadResult, r.err
 }
 
@@ -186,6 +252,8 @@ type fakeSessions struct {
 	created          domain.PullPage
 	next             domain.PullPage
 	err              error
+	createErr        error
+	nextErr          error
 	createCalled     bool
 	createProjection domain.PullProjection
 	createLimit      int
@@ -199,6 +267,9 @@ func (s *fakeSessions) Create(_ context.Context, _ domain.Identity, projection d
 	s.createCalled = true
 	s.createProjection = projection
 	s.createLimit = limit
+	if s.createErr != nil {
+		return s.created, s.createErr
+	}
 	return s.created, s.err
 }
 
@@ -207,6 +278,9 @@ func (s *fakeSessions) Next(_ context.Context, identity domain.Identity, syncID 
 	s.nextIdentity = identity
 	s.nextSyncID = syncID
 	s.nextPage = page
+	if s.nextErr != nil {
+		return s.next, s.nextErr
+	}
 	return s.next, s.err
 }
 

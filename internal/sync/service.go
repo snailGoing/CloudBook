@@ -11,7 +11,28 @@ import (
 
 var ErrInvalidPullRequest = errors.New("invalid pull request")
 
-type temporaryError struct{ error }
+// InfrastructureSource identifies the external storage boundary that failed.
+type InfrastructureSource string
+
+const (
+	MySQL InfrastructureSource = "mysql"
+	Redis InfrastructureSource = "redis"
+)
+
+type temporaryError struct{ cause error }
+
+func (err temporaryError) Error() string { return err.cause.Error() }
+func (err temporaryError) Unwrap() error { return err.cause }
+
+type storageError struct {
+	source InfrastructureSource
+	cause  error
+}
+
+func (err *storageError) Error() string {
+	return string(err.source) + " storage failure: " + err.cause.Error()
+}
+func (err *storageError) Unwrap() error { return err.cause }
 
 // Temporary marks an infrastructure failure as retryable at the transport
 // boundary without tying the service to a particular MySQL or Redis client.
@@ -19,7 +40,45 @@ func Temporary(err error) error {
 	if err == nil {
 		return nil
 	}
-	return temporaryError{error: err}
+	return temporaryError{cause: err}
+}
+
+// StorageSource reports the external storage boundary of a categorized error.
+func StorageSource(err error) (InfrastructureSource, bool) {
+	var storage *storageError
+	if !errors.As(err, &storage) {
+		return "", false
+	}
+	return storage.source, true
+}
+
+func storageFailure(source InfrastructureSource, err error) error {
+	if err == nil || isDomainError(err) {
+		return err
+	}
+	return &storageError{source: source, cause: err}
+}
+
+func isDomainError(err error) bool {
+	for _, stable := range []error{
+		domain.ErrInvalidUpload,
+		domain.ErrInvalidDeviceID,
+		domain.ErrDuplicateOperationID,
+		domain.ErrInvalidTimestamp,
+		domain.ErrCacheVersionStale,
+		domain.ErrSyncBusy,
+		domain.ErrCommitUnknown,
+		domain.ErrSyncSessionExpired,
+		domain.ErrSyncSessionForbidden,
+		domain.ErrSyncSessionCorrupted,
+		domain.ErrPageOutOfOrder,
+		domain.ErrSyncResultTooLarge,
+	} {
+		if errors.Is(err, stable) {
+			return true
+		}
+	}
+	return false
 }
 
 // IsTemporary reports whether an error was explicitly marked retryable.
@@ -74,7 +133,8 @@ func (s *Service) Pull(ctx context.Context, identity domain.Identity, request Pu
 		if request.Page < 2 || request.Limit != 0 || request.CacheVersion != nil {
 			return domain.PullPage{}, ErrInvalidPullRequest
 		}
-		return s.sessions.Next(ctx, identity, request.SyncID, request.Page)
+		page, err := s.sessions.Next(ctx, identity, request.SyncID, request.Page)
+		return page, storageFailure(Redis, err)
 	}
 	if request.Page != 1 || request.Limit < 1 || request.Limit > 200 {
 		return domain.PullPage{}, ErrInvalidPullRequest
@@ -82,14 +142,15 @@ func (s *Service) Pull(ctx context.Context, identity domain.Identity, request Pu
 
 	route := s.router.Route(identity.UserID)
 	if err := s.repository.EnsureAccount(ctx, route, identity.UserID); err != nil {
-		return domain.PullPage{}, err
+		return domain.PullPage{}, storageFailure(MySQL, err)
 	}
 	projection, err := s.repository.LoadPull(ctx, route, identity.UserID, request.CacheVersion)
 	if err != nil {
-		return domain.PullPage{}, err
+		return domain.PullPage{}, storageFailure(MySQL, err)
 	}
 	if len(projection.States) > request.Limit {
-		return s.sessions.Create(ctx, identity, projection, request.Limit)
+		page, err := s.sessions.Create(ctx, identity, projection, request.Limit)
+		return page, storageFailure(Redis, err)
 	}
 	version := projection.TargetVersion
 	return domain.PullPage{
@@ -109,7 +170,8 @@ func (s *Service) Upload(ctx context.Context, identity domain.Identity, request 
 	}
 	route := s.router.Route(identity.UserID)
 	if err := s.repository.EnsureAccount(ctx, route, identity.UserID); err != nil {
-		return domain.UploadOutcome{}, err
+		return domain.UploadOutcome{}, storageFailure(MySQL, err)
 	}
-	return s.repository.Upload(ctx, route, identity.UserID, normalized)
+	outcome, err := s.repository.Upload(ctx, route, identity.UserID, normalized)
+	return outcome, storageFailure(MySQL, err)
 }

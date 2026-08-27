@@ -64,7 +64,17 @@ func (h *handler) instrument(next http.Handler) http.Handler {
 		started := time.Now()
 		state := &requestState{requestID: requestID(request), serverMS: started.UnixMilli(), route: routeName(request), code: "OK"}
 		writer := &statusWriter{ResponseWriter: response, status: http.StatusOK}
-		next.ServeHTTP(writer, request.WithContext(context.WithValue(request.Context(), stateKey{}, state)))
+		request = request.WithContext(context.WithValue(request.Context(), stateKey{}, state))
+		allowedMethod, knownRoute := routeMethod(request.URL.Path)
+		switch {
+		case !knownRoute:
+			h.writeErrorCode(writer, request, http.StatusNotFound, "NOT_FOUND")
+		case request.Method != allowedMethod:
+			writer.Header().Set("Allow", allowedMethod)
+			h.writeErrorCode(writer, request, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED")
+		default:
+			next.ServeHTTP(writer, request)
+		}
 		h.metrics.ObserveHTTP(state.route, request.Method, strconv.Itoa(writer.status), state.code, time.Since(started).Seconds())
 		slog.Default().Info("bookshelf request complete", "request_id", state.requestID, "route", state.route, "status", writer.status, "code", state.code)
 	})
@@ -93,7 +103,7 @@ func (h *handler) pull(response http.ResponseWriter, request *http.Request) {
 	}
 	page, err := h.service.Pull(request.Context(), identity, pullRequest)
 	if err != nil {
-		if pullRequest.SyncID != "" {
+		if source, categorized := shelfsync.StorageSource(err); categorized && source == shelfsync.Redis {
 			h.metrics.ObserveRedisError()
 		}
 		h.writeError(response, request, err)
@@ -122,6 +132,10 @@ func (h *handler) upload(response http.ResponseWriter, request *http.Request) {
 		h.writeError(response, request, err)
 		return
 	}
+	if body.DeviceID == "" || !isCanonicalUUID(body.DeviceID) {
+		h.writeError(response, request, domain.ErrInvalidDeviceID)
+		return
+	}
 	if body.DeviceID != identity.DeviceID {
 		h.writeError(response, request, domain.ErrSyncSessionForbidden)
 		return
@@ -129,6 +143,10 @@ func (h *handler) upload(response http.ResponseWriter, request *http.Request) {
 	cacheVersion, err := requiredQueryUint64(request, "cache_ver")
 	if err != nil {
 		h.writeError(response, request, shelfsync.ErrInvalidPullRequest)
+		return
+	}
+	if len(body.Items) == 0 {
+		h.writeError(response, request, domain.ErrInvalidUpload)
 		return
 	}
 	if len(body.Items) > 200 {
@@ -352,6 +370,17 @@ func routeName(request *http.Request) string {
 		return "metrics"
 	default:
 		return "not_found"
+	}
+}
+
+func routeMethod(path string) (string, bool) {
+	switch path {
+	case "/api/v1/shelf/list", "/health/live", "/health/ready", "/metrics":
+		return http.MethodGet, true
+	case "/api/v1/shelf/update":
+		return http.MethodPost, true
+	default:
+		return "", false
 	}
 }
 
