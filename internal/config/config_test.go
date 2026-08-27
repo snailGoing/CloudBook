@@ -1,0 +1,125 @@
+package config_test
+
+import (
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/snailGoing/CloudBook/internal/config"
+)
+
+func TestLoadUsesDevelopmentDefaultsAndParsesConfiguredValues(t *testing.T) {
+	t.Setenv("ENV", "development")
+	t.Setenv("MYSQL_CLUSTER_0_DSN", "user:pass@tcp(mysql-0:3306)/bookshelf")
+	t.Setenv("MYSQL_CLUSTER_1_DSN", "user:pass@tcp(mysql-1:3306)/bookshelf")
+	t.Setenv("SLOT_MAP", alternatingSlots())
+	t.Setenv("MYSQL_MAX_OPEN_CONNS", "25")
+	t.Setenv("MYSQL_MAX_IDLE_CONNS", "10")
+	t.Setenv("MYSQL_CONN_MAX_LIFETIME", "45m")
+	t.Setenv("MYSQL_CONN_MAX_IDLE_TIME", "5m")
+	t.Setenv("SHUTDOWN_TIMEOUT", "20s")
+	t.Setenv("DEV_TRUSTED_HEADERS", "true")
+
+	cfg, err := config.Load()
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.Environment != "development" {
+		t.Fatalf("Environment = %q, want development", cfg.Environment)
+	}
+	if !cfg.TrustedHeaders {
+		t.Fatal("TrustedHeaders = false, want true")
+	}
+	if cfg.ClusterDSNs["0"] != "user:pass@tcp(mysql-0:3306)/bookshelf" {
+		t.Fatalf("ClusterDSNs[0] = %q", cfg.ClusterDSNs["0"])
+	}
+	if cfg.ClusterDSNs["1"] != "user:pass@tcp(mysql-1:3306)/bookshelf" {
+		t.Fatalf("ClusterDSNs[1] = %q", cfg.ClusterDSNs["1"])
+	}
+	if cfg.SlotMap[0] != "0" || cfg.SlotMap[1] != "1" || cfg.SlotMap[255] != "1" {
+		t.Fatalf("SlotMap was not parsed as alternating cluster IDs: [%q, %q, %q]", cfg.SlotMap[0], cfg.SlotMap[1], cfg.SlotMap[255])
+	}
+	if cfg.MySQLMaxOpenConns != 25 || cfg.MySQLMaxIdleConns != 10 {
+		t.Fatalf("pool sizes = (%d, %d), want (25, 10)", cfg.MySQLMaxOpenConns, cfg.MySQLMaxIdleConns)
+	}
+	if cfg.MySQLConnMaxLifetime != 45*time.Minute || cfg.MySQLConnMaxIdleTime != 5*time.Minute || cfg.ShutdownTimeout != 20*time.Second {
+		t.Fatalf("durations = (%v, %v, %v), want (45m, 5m, 20s)", cfg.MySQLConnMaxLifetime, cfg.MySQLConnMaxIdleTime, cfg.ShutdownTimeout)
+	}
+}
+
+func TestLoadAllowsMissingMySQLDSNsOnlyInTestMode(t *testing.T) {
+	t.Setenv("ENV", "test")
+	t.Setenv("MYSQL_CLUSTER_0_DSN", "")
+	t.Setenv("MYSQL_CLUSTER_1_DSN", "")
+	t.Setenv("SLOT_MAP", alternatingSlots())
+
+	if _, err := config.Load(); err != nil {
+		t.Fatalf("Load() error = %v, want test mode to allow empty DSNs", err)
+	}
+}
+
+func TestLoadRejectsMissingMySQLDSNOutsideTestMode(t *testing.T) {
+	t.Setenv("ENV", "development")
+	t.Setenv("MYSQL_CLUSTER_0_DSN", "user:pass@tcp(mysql-0:3306)/bookshelf")
+	t.Setenv("MYSQL_CLUSTER_1_DSN", "")
+	t.Setenv("SLOT_MAP", alternatingSlots())
+
+	if _, err := config.Load(); err == nil {
+		t.Fatal("Load() error = nil, want missing MySQL DSN error")
+	}
+}
+
+func TestLoadRejectsIncompleteSlotMap(t *testing.T) {
+	t.Setenv("ENV", "test")
+	t.Setenv("SLOT_MAP", strings.Repeat("0,", 254)+"0")
+
+	if _, err := config.Load(); err == nil {
+		t.Fatal("Load() error = nil, want incomplete slot map error")
+	}
+}
+
+func TestLoadRejectsUnknownSlotCluster(t *testing.T) {
+	t.Setenv("ENV", "test")
+	mapValue := strings.Split(alternatingSlots(), ",")
+	mapValue[127] = "2"
+	t.Setenv("SLOT_MAP", strings.Join(mapValue, ","))
+
+	if _, err := config.Load(); err == nil {
+		t.Fatal("Load() error = nil, want unknown slot cluster error")
+	}
+}
+
+func TestLoadRejectsInvalidPoolAndDuration(t *testing.T) {
+	t.Setenv("ENV", "test")
+	t.Setenv("SLOT_MAP", alternatingSlots())
+	t.Setenv("MYSQL_MAX_OPEN_CONNS", "zero")
+	if _, err := config.Load(); err == nil {
+		t.Fatal("Load() error = nil, want invalid pool size error")
+	}
+
+	t.Setenv("MYSQL_MAX_OPEN_CONNS", "1")
+	t.Setenv("MYSQL_CONN_MAX_LIFETIME", "later")
+	if _, err := config.Load(); err == nil {
+		t.Fatal("Load() error = nil, want invalid duration error")
+	}
+}
+
+func TestLoadRejectsTrustedHeadersInProduction(t *testing.T) {
+	t.Setenv("ENV", "production")
+	t.Setenv("MYSQL_CLUSTER_0_DSN", "user:pass@tcp(mysql-0:3306)/bookshelf")
+	t.Setenv("MYSQL_CLUSTER_1_DSN", "user:pass@tcp(mysql-1:3306)/bookshelf")
+	t.Setenv("SLOT_MAP", alternatingSlots())
+	t.Setenv("DEV_TRUSTED_HEADERS", "true")
+
+	if _, err := config.Load(); err == nil {
+		t.Fatal("Load() error = nil, want production trusted headers error")
+	}
+}
+
+func alternatingSlots() string {
+	slots := make([]string, 256)
+	for i := range slots {
+		slots[i] = string(rune('0' + (i & 1)))
+	}
+	return strings.Join(slots, ",")
+}
