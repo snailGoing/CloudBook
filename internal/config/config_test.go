@@ -116,6 +116,22 @@ func TestLoadRejectsTrustedHeadersInProduction(t *testing.T) {
 	}
 }
 
+func TestLoadRejectsTrustedHeadersOutsideRecognizedDevelopmentModes(t *testing.T) {
+	for _, environment := range []string{"prod", "Production"} {
+		t.Run(environment, func(t *testing.T) {
+			t.Setenv("ENV", environment)
+			t.Setenv("MYSQL_CLUSTER_0_DSN", "user:pass@tcp(mysql-0:3306)/bookshelf")
+			t.Setenv("MYSQL_CLUSTER_1_DSN", "user:pass@tcp(mysql-1:3306)/bookshelf")
+			t.Setenv("SLOT_MAP", alternatingSlots())
+			t.Setenv("DEV_TRUSTED_HEADERS", "true")
+
+			if _, err := config.Load(); err == nil {
+				t.Fatalf("Load() error = nil, want trusted headers rejected for ENV=%q", environment)
+			}
+		})
+	}
+}
+
 func alternatingSlots() string {
 	slots := make([]string, 256)
 	for i := range slots {

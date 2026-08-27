@@ -45,8 +45,8 @@ func Load() (Config, error) {
 	if cfg.TrustedHeaders, err = boolValue("DEV_TRUSTED_HEADERS", false); err != nil {
 		return Config{}, err
 	}
-	if cfg.Environment == "production" && cfg.TrustedHeaders {
-		return Config{}, fmt.Errorf("DEV_TRUSTED_HEADERS cannot be enabled in production")
+	if cfg.TrustedHeaders && cfg.Environment != "development" && cfg.Environment != "test" {
+		return Config{}, fmt.Errorf("DEV_TRUSTED_HEADERS can only be enabled in development or test mode")
 	}
 	if cfg.Environment != "test" {
 		for _, clusterID := range []string{cluster0, cluster1} {
