@@ -1,0 +1,207 @@
+package mysql
+
+import (
+	"context"
+	"database/sql"
+	"encoding/hex"
+	"fmt"
+
+	"github.com/snailGoing/CloudBook/internal/domain"
+	"github.com/snailGoing/CloudBook/internal/routing"
+)
+
+// Repository is connectionless. The caller supplies the selected writer in
+// routing.Route for each operation.
+type Repository struct{}
+
+// NewRepository returns a connectionless bookshelf storage repository.
+func NewRepository() *Repository {
+	return &Repository{}
+}
+
+// EnsureAccount lazily creates the version-clock row used by a user's pull
+// and upload operations.
+func (r *Repository) EnsureAccount(ctx context.Context, route routing.Route, userID uint64) error {
+	if route.Writer == nil {
+		return fmt.Errorf("ensure account: nil writer")
+	}
+	_, err := route.Writer.ExecContext(ctx, `INSERT IGNORE INTO user_sync_clock
+		(slot_id,user_id,current_cache_ver,min_retained_cache_ver,updated_at)
+		VALUES (?,?,0,0,NOW(3))`, route.SlotID, userID)
+	if err != nil {
+		return fmt.Errorf("ensure account: %w", err)
+	}
+	return nil
+}
+
+// LoadPull reads a fully materialized full or delta projection from one
+// repeatable-read, read-only snapshot.
+func (r *Repository) LoadPull(ctx context.Context, route routing.Route, userID uint64, clientVersion *uint64) (domain.PullProjection, error) {
+	if route.Writer == nil {
+		return domain.PullProjection{}, fmt.Errorf("load pull: nil writer")
+	}
+	tx, err := route.Writer.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if err != nil {
+		return domain.PullProjection{}, fmt.Errorf("begin pull snapshot: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
+
+	var targetVersion, minRetainedVersion uint64
+	if err := tx.QueryRowContext(ctx, `SELECT current_cache_ver, min_retained_cache_ver
+		FROM `+quoteIdentifier("user_sync_clock")+`
+		WHERE slot_id = ? AND user_id = ?`, route.SlotID, userID).Scan(&targetVersion, &minRetainedVersion); err != nil {
+		return domain.PullProjection{}, fmt.Errorf("read pull clock: %w", err)
+	}
+
+	mode := pullMode(clientVersion, targetVersion, minRetainedVersion)
+	projection := domain.PullProjection{Mode: mode, TargetVersion: targetVersion}
+	if mode == domain.SyncDelta && clientVersion != nil && *clientVersion == targetVersion {
+		if err := tx.Commit(); err != nil {
+			return domain.PullProjection{}, fmt.Errorf("commit pull snapshot: %w", err)
+		}
+		committed = true
+		return projection, nil
+	}
+
+	query, args := pullStateQuery(mode, route, userID, clientVersion, targetVersion)
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return domain.PullProjection{}, fmt.Errorf("read pull states: %w", err)
+	}
+	states, err := materializeBookStates(rows)
+	if err != nil {
+		return domain.PullProjection{}, fmt.Errorf("materialize pull states: %w", err)
+	}
+	projection.States = states
+
+	if err := tx.Commit(); err != nil {
+		return domain.PullProjection{}, fmt.Errorf("commit pull snapshot: %w", err)
+	}
+	committed = true
+	return projection, nil
+}
+
+func pullMode(clientVersion *uint64, targetVersion, minRetainedVersion uint64) domain.SyncMode {
+	if clientVersion != nil && *clientVersion == targetVersion {
+		return domain.SyncDelta
+	}
+	if clientVersion == nil || *clientVersion == 0 || *clientVersion > targetVersion || *clientVersion < minRetainedVersion {
+		return domain.SyncFull
+	}
+	return domain.SyncDelta
+}
+
+func pullStateQuery(mode domain.SyncMode, route routing.Route, userID uint64, clientVersion *uint64, targetVersion uint64) (string, []any) {
+	const columns = `book_id, book_name, author, cover_uri, shelf_status, added_at, removed_at, last_read_at,
+		chapter_id, chapter_order, content_version, anchor_id, anchor_offset, percent_bp, last_op_type,
+		last_changed_at_ms, last_device_id, last_change_ver`
+	base := `SELECT ` + columns + `
+		FROM ` + quoteIdentifier(route.StateTable) + `
+		WHERE slot_id = ? AND user_id = ?`
+	if mode == domain.SyncFull {
+		return base + ` AND shelf_status = ?
+		ORDER BY last_changed_at_ms DESC, book_id ASC`, []any{route.SlotID, userID, uint8(1)}
+	}
+	return base + ` AND last_change_ver > ? AND last_change_ver <= ?
+		ORDER BY last_changed_at_ms DESC, book_id ASC`, []any{route.SlotID, userID, *clientVersion, targetVersion}
+}
+
+func materializeBookStates(rows *sql.Rows) ([]domain.BookState, error) {
+	states := make([]domain.BookState, 0)
+	for rows.Next() {
+		state, err := scanBookState(rows)
+		if err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		states = append(states, state)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	return states, nil
+}
+
+func scanBookState(rows *sql.Rows) (domain.BookState, error) {
+	var (
+		state                                   domain.BookState
+		coverURI, anchorID                      sql.NullString
+		addedAt, removedAt, lastReadAt          sql.NullTime
+		chapterID, chapterOrder, contentVersion sql.NullInt64
+		anchorOffset                            sql.NullInt64
+		shelfStatus, lastOpType                 uint8
+		percentBP                               uint16
+		lastDeviceID                            []byte
+	)
+	if err := rows.Scan(
+		&state.BookID, &state.BookName, &state.Author, &coverURI, &shelfStatus, &addedAt, &removedAt, &lastReadAt,
+		&chapterID, &chapterOrder, &contentVersion, &anchorID, &anchorOffset, &percentBP, &lastOpType,
+		&state.LastChangedAtMS, &lastDeviceID, &state.LastChangeVersion,
+	); err != nil {
+		return domain.BookState{}, err
+	}
+
+	operation, err := operationType(lastOpType)
+	if err != nil {
+		return domain.BookState{}, err
+	}
+	deviceID, err := uuidString(lastDeviceID)
+	if err != nil {
+		return domain.BookState{}, err
+	}
+
+	state.CoverURI = coverURI.String
+	state.OnShelf = shelfStatus == 1
+	state.AddedAtMS = unixMilli(addedAt)
+	state.RemovedAtMS = unixMilli(removedAt)
+	state.LastReadAtMS = unixMilli(lastReadAt)
+	state.HasProgress = chapterID.Valid
+	if chapterID.Valid {
+		state.ChapterID = uint64(chapterID.Int64)
+		state.ChapterOrder = uint32(chapterOrder.Int64)
+		state.ContentVersion = uint64(contentVersion.Int64)
+		state.AnchorID = anchorID.String
+		state.AnchorOffset = uint32(anchorOffset.Int64)
+	}
+	state.PercentBP = uint16(percentBP)
+	state.LastOpType = operation
+	state.LastDeviceID = deviceID
+	return state, nil
+}
+
+func unixMilli(value sql.NullTime) int64 {
+	if !value.Valid {
+		return 0
+	}
+	return value.Time.UnixMilli()
+}
+
+func operationType(value uint8) (domain.OperationType, error) {
+	switch value {
+	case 1:
+		return domain.Add, nil
+	case 2:
+		return domain.Remove, nil
+	case 3:
+		return domain.UpdateProgress, nil
+	default:
+		return "", fmt.Errorf("invalid last operation type %d", value)
+	}
+}
+
+func uuidString(value []byte) (string, error) {
+	if len(value) != 16 {
+		return "", fmt.Errorf("invalid binary UUID length %d", len(value))
+	}
+	encoded := hex.EncodeToString(value)
+	return encoded[0:8] + "-" + encoded[8:12] + "-" + encoded[12:16] + "-" + encoded[16:20] + "-" + encoded[20:32], nil
+}

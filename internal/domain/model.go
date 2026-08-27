@@ -127,3 +127,20 @@ type MergeOutcome struct {
 	Results []ItemResult
 	Changed []BookState
 }
+
+// SyncMode describes whether a pull is a full state projection or an
+// incremental projection from a client cache version.
+type SyncMode string
+
+const (
+	SyncFull  SyncMode = "FULL"
+	SyncDelta SyncMode = "DELTA"
+)
+
+// PullProjection is the fully materialized, consistently read result of a
+// bookshelf pull before it is divided into response pages.
+type PullProjection struct {
+	Mode          SyncMode
+	TargetVersion uint64
+	States        []BookState
+}
