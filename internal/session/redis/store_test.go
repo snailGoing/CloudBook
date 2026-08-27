@@ -109,6 +109,46 @@ func TestNextReportsSessionWithMissingMetadataAsCorrupted(t *testing.T) {
 	}
 }
 
+func TestNextRejectsOutOfRangePageAsCorrupted(t *testing.T) {
+	store, _ := newMiniRedisStore(t)
+	first := mustCreate(t, store, projection(3, 13), 2)
+	if _, err := store.Next(ctx, identity, first.SyncID, 3); err != domain.ErrSyncSessionCorrupted {
+		t.Fatalf("Next(page beyond final) error = %v, want %v", err, domain.ErrSyncSessionCorrupted)
+	}
+}
+
+func TestNextRejectsNoncanonicalNumericMetadataWithoutAdvancing(t *testing.T) {
+	cases := []struct {
+		name  string
+		field string
+		value string
+	}{
+		{name: "fractional page count", field: "page_count", value: "2.5"},
+		{name: "leading zero page count", field: "page_count", value: "02"},
+		{name: "fractional last served page", field: "last_served_page", value: "1.5"},
+		{name: "leading zero last served page", field: "last_served_page", value: "01"},
+		{name: "fractional target version", field: "target_version", value: "13.5"},
+		{name: "leading zero target version", field: "target_version", value: "013"},
+		{name: "overflow target version", field: "target_version", value: "18446744073709551616"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store, mini := newMiniRedisStore(t)
+			first := mustCreate(t, store, projection(3, 13), 2)
+			key := onlySessionKey(t, mini)
+			mini.HSet(key, tc.field, tc.value)
+			before := mini.HGet(key, "last_served_page")
+
+			if _, err := store.Next(ctx, identity, first.SyncID, 2); err != domain.ErrSyncSessionCorrupted {
+				t.Fatalf("Next() error = %v, want %v after %s=%q", err, domain.ErrSyncSessionCorrupted, tc.field, tc.value)
+			}
+			if got := mini.HGet(key, "last_served_page"); got != before {
+				t.Fatalf("last_served_page after rejected metadata = %q, want unchanged %q", got, before)
+			}
+		})
+	}
+}
+
 func TestCreateRejectsOversizedCompressedResultWithoutWritingSession(t *testing.T) {
 	store, mini := newMiniRedisStore(t)
 	projection := domain.PullProjection{Mode: domain.SyncFull, TargetVersion: 13}
