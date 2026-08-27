@@ -333,7 +333,7 @@ func stateUpsertPattern(rowCount int) string {
 	const assignments = `book_name=VALUES(book_name),author=VALUES(author),cover_uri=VALUES(cover_uri),shelf_status=VALUES(shelf_status),added_at=VALUES(added_at),removed_at=VALUES(removed_at),last_read_at=VALUES(last_read_at),chapter_id=VALUES(chapter_id),chapter_order=VALUES(chapter_order),content_version=VALUES(content_version),anchor_id=VALUES(anchor_id),anchor_offset=VALUES(anchor_offset),percent_bp=VALUES(percent_bp),last_op_type=VALUES(last_op_type),last_changed_at_ms=VALUES(last_changed_at_ms),last_device_id=VALUES(last_device_id),last_change_ver=VALUES(last_change_ver),updated_at=VALUES(updated_at)`
 	row := `(` + strings.TrimSuffix(strings.Repeat(`?,`, 20), `,`) + `,UTC_TIMESTAMP(3))`
 	statement := `INSERT INTO ` + "`user_book_state_042`" + ` (` + columns + `) VALUES ` + strings.TrimSuffix(strings.Repeat(row+`,`, rowCount), `,`) + ` ON DUPLICATE KEY UPDATE ` + assignments
-	return regexp.QuoteMeta(statement)
+	return `^` + regexp.QuoteMeta(statement) + `$`
 }
 
 func placeholdersPattern(count int) string {
