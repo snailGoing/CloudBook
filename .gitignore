@@ -1,0 +1,6 @@
+.DS_Store
+.env
+.superpowers/
+.worktrees/
+bin/
+coverage.out
