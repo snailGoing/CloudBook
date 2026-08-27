@@ -3,7 +3,9 @@ package sync
 
 import (
 	"context"
+	"database/sql/driver"
 	"errors"
+	"net"
 	"time"
 
 	"github.com/snailGoing/CloudBook/internal/domain"
@@ -25,8 +27,9 @@ func (err temporaryError) Error() string { return err.cause.Error() }
 func (err temporaryError) Unwrap() error { return err.cause }
 
 type storageError struct {
-	source InfrastructureSource
-	cause  error
+	source    InfrastructureSource
+	retryable bool
+	cause     error
 }
 
 func (err *storageError) Error() string {
@@ -52,11 +55,26 @@ func StorageSource(err error) (InfrastructureSource, bool) {
 	return storage.source, true
 }
 
+// StorageRetryable reports whether a categorized storage failure has evidence
+// that retrying the dependency may succeed.
+func StorageRetryable(err error) bool {
+	var storage *storageError
+	return errors.As(err, &storage) && storage.retryable
+}
+
 func storageFailure(source InfrastructureSource, err error) error {
 	if err == nil || isDomainError(err) {
 		return err
 	}
-	return &storageError{source: source, cause: err}
+	return &storageError{source: source, retryable: retryableStorageError(err), cause: err}
+}
+
+func retryableStorageError(err error) bool {
+	if IsTemporary(err) || errors.Is(err, driver.ErrBadConn) {
+		return true
+	}
+	var networkError net.Error
+	return errors.As(err, &networkError) && (networkError.Timeout() || networkError.Temporary())
 }
 
 func isDomainError(err error) bool {

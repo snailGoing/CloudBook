@@ -15,7 +15,7 @@ type apiError struct {
 }
 
 func classifyError(err error) apiError {
-	if _, categorized := shelfsync.StorageSource(err); categorized {
+	if _, categorized := shelfsync.StorageSource(err); categorized && shelfsync.StorageRetryable(err) {
 		return apiError{status: http.StatusServiceUnavailable, code: "TEMPORARY_UNAVAILABLE"}
 	}
 	switch {

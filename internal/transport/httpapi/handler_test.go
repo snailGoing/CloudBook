@@ -3,8 +3,10 @@ package httpapi_test
 import (
 	"bytes"
 	"context"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -180,23 +182,43 @@ func TestStorageFailuresBecomeUnavailableAndOnlyRedisIncrementsRedisMetric(t *te
 	for _, test := range []struct {
 		name           string
 		service        *shelfsync.Service
+		status         int
+		code           string
 		wantRedisError string
 	}{
 		{
-			name:           "mysql",
-			service:        shelfsync.NewService(boundaryRouter{}, &boundaryRepository{loadErr: errors.New("writer reset")}, &boundarySessions{}),
+			name:           "temporary mysql",
+			service:        shelfsync.NewService(boundaryRouter{}, &boundaryRepository{loadErr: driver.ErrBadConn}, &boundarySessions{}),
+			status:         http.StatusServiceUnavailable,
+			code:           "TEMPORARY_UNAVAILABLE",
 			wantRedisError: "bookshelf_pull_redis_errors_total 0",
 		},
 		{
-			name:           "redis create",
-			service:        shelfsync.NewService(boundaryRouter{}, &boundaryRepository{projection: domain.PullProjection{Mode: domain.SyncFull, TargetVersion: 2, States: []domain.BookState{{BookID: 1}, {BookID: 2}}}}, &boundarySessions{createErr: errors.New("session store down")}),
+			name:           "temporary redis create",
+			service:        shelfsync.NewService(boundaryRouter{}, &boundaryRepository{projection: domain.PullProjection{Mode: domain.SyncFull, TargetVersion: 2, States: []domain.BookState{{BookID: 1}, {BookID: 2}}}}, &boundarySessions{createErr: &net.DNSError{IsTimeout: true}}),
+			status:         http.StatusServiceUnavailable,
+			code:           "TEMPORARY_UNAVAILABLE",
+			wantRedisError: "bookshelf_pull_redis_errors_total 1",
+		},
+		{
+			name:           "permanent mysql",
+			service:        shelfsync.NewService(boundaryRouter{}, &boundaryRepository{loadErr: errors.New("invalid generated table")}, &boundarySessions{}),
+			status:         http.StatusInternalServerError,
+			code:           "INTERNAL",
+			wantRedisError: "bookshelf_pull_redis_errors_total 0",
+		},
+		{
+			name:           "permanent redis create",
+			service:        shelfsync.NewService(boundaryRouter{}, &boundaryRepository{projection: domain.PullProjection{Mode: domain.SyncFull, TargetVersion: 2, States: []domain.BookState{{BookID: 1}, {BookID: 2}}}}, &boundarySessions{createErr: errors.New("corrupt page codec")}),
+			status:         http.StatusInternalServerError,
+			code:           "INTERNAL",
 			wantRedisError: "bookshelf_pull_redis_errors_total 1",
 		},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			metrics := observability.NewMetrics()
 			handler := httpapi.NewHandler(test.service, httpapi.NewTrustedHeaderIdentityProvider(), metrics)
-			assertError(t, serve(handler, authenticatedRequest(http.MethodGet, "/api/v1/shelf/list?page=1&limit=1", nil)), http.StatusServiceUnavailable, "TEMPORARY_UNAVAILABLE")
+			assertError(t, serve(handler, authenticatedRequest(http.MethodGet, "/api/v1/shelf/list?page=1&limit=1", nil)), test.status, test.code)
 			metricsResponse := serve(handler, httptest.NewRequest(http.MethodGet, "/metrics", nil))
 			if !strings.Contains(metricsResponse.Body.String(), test.wantRedisError) {
 				t.Fatalf("GET metrics = %q, want %q", metricsResponse.Body.String(), test.wantRedisError)
@@ -276,6 +298,19 @@ func TestExpectedSessionErrorsKeepStableResponsesWithoutRedisErrorMetrics(t *tes
 				t.Fatalf("GET metrics = %q, want no Redis infrastructure error", metricsResponse.Body.String())
 			}
 		})
+	}
+}
+
+func TestCorruptedSessionPullReturnsStableErrorWithoutRedisInfrastructureMetric(t *testing.T) {
+	t.Parallel()
+	metrics := observability.NewMetrics()
+	service := shelfsync.NewService(boundaryRouter{}, &boundaryRepository{}, &boundarySessions{nextErr: domain.ErrSyncSessionCorrupted})
+	handler := httpapi.NewHandler(service, httpapi.NewTrustedHeaderIdentityProvider(), metrics)
+	syncID := "00112233445566778899aabbccddeeff"
+	assertError(t, serve(handler, authenticatedRequest(http.MethodGet, "/api/v1/shelf/list?sync_id="+syncID+"&page=2", nil)), http.StatusInternalServerError, "SYNC_SESSION_CORRUPTED")
+	metricsResponse := serve(handler, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+	if !strings.Contains(metricsResponse.Body.String(), "bookshelf_pull_redis_errors_total 0") {
+		t.Fatalf("GET metrics = %q, want no Redis infrastructure error", metricsResponse.Body.String())
 	}
 }
 

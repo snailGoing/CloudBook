@@ -2,7 +2,9 @@ package sync_test
 
 import (
 	"context"
+	"database/sql/driver"
 	"errors"
+	"net"
 	"reflect"
 	"testing"
 	"time"
@@ -189,6 +191,56 @@ func TestServiceClassifiesOnlyInfrastructureFailuresByStorageBoundary(t *testing
 	}
 	if source, ok := shelfsync.StorageSource(err); ok {
 		t.Fatalf("Pull() storage source = %q, want no infrastructure category for a domain error", source)
+	}
+}
+
+func TestServiceSeparatesStorageSourceFromRetryability(t *testing.T) {
+	t.Parallel()
+	for _, test := range []struct {
+		name       string
+		service    *shelfsync.Service
+		request    shelfsync.PullRequest
+		wantSource shelfsync.InfrastructureSource
+		retryable  bool
+	}{
+		{
+			name:       "temporary mysql driver failure",
+			service:    shelfsync.NewService(&fakeRouter{route: serviceRoute}, &fakeRepository{loadErr: driver.ErrBadConn}, &fakeSessions{}),
+			request:    shelfsync.PullRequest{Page: 1, Limit: 1},
+			wantSource: shelfsync.MySQL,
+			retryable:  true,
+		},
+		{
+			name:       "permanent mysql failure",
+			service:    shelfsync.NewService(&fakeRouter{route: serviceRoute}, &fakeRepository{loadErr: errors.New("invalid generated table")}, &fakeSessions{}),
+			request:    shelfsync.PullRequest{Page: 1, Limit: 1},
+			wantSource: shelfsync.MySQL,
+			retryable:  false,
+		},
+		{
+			name:       "temporary redis timeout",
+			service:    shelfsync.NewService(&fakeRouter{route: serviceRoute}, &fakeRepository{}, &fakeSessions{nextErr: &net.DNSError{IsTimeout: true}}),
+			request:    shelfsync.PullRequest{SyncID: "aabb", Page: 2},
+			wantSource: shelfsync.Redis,
+			retryable:  true,
+		},
+		{
+			name:       "permanent redis failure",
+			service:    shelfsync.NewService(&fakeRouter{route: serviceRoute}, &fakeRepository{}, &fakeSessions{nextErr: errors.New("corrupt page codec")}),
+			request:    shelfsync.PullRequest{SyncID: "aabb", Page: 2},
+			wantSource: shelfsync.Redis,
+			retryable:  false,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			_, err := test.service.Pull(context.Background(), serviceIdentity, test.request)
+			if source, ok := shelfsync.StorageSource(err); !ok || source != test.wantSource {
+				t.Fatalf("Pull() storage source = %q, %t, want %q, true", source, ok, test.wantSource)
+			}
+			if got := shelfsync.StorageRetryable(err); got != test.retryable {
+				t.Fatalf("Pull() retryable = %t, want %t", got, test.retryable)
+			}
+		})
 	}
 }
 
