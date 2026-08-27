@@ -75,3 +75,65 @@ ok      github.com/snailGoing/CloudBook/internal/storage/mysql    2.391s
 ## Concerns
 
 - `go-sqlmock` verifies transaction/query sequencing but does not expose `sql.TxOptions` for direct assertion. The implementation passes `sql.LevelRepeatableRead` and `ReadOnly: true` directly to `BeginTx`; an integration test against MySQL remains the appropriate verification of server-level snapshot semantics.
+
+## Fix Round 1: UTC MySQL DSNs
+
+Root cause: `LoadPull` scans nullable `DATETIME` values into `sql.NullTime`, but `go-sql-driver/mysql` returns `[]byte` for those values unless the opening DSN has `parseTime=true`. The original cluster opener passed configured DSNs unchanged, while documented/test DSNs omit that option. This causes real rows with non-null state timestamps to fail scan despite SQL mocks using `time.Time` fixtures.
+
+Covering test: `TestNormalizeDSNEnforcesUTCTimeSemantics` reparses the normalized DSN and verifies preserved credentials, address, database, and application parameters, plus `ParseTime=true`, `Loc=time.UTC`, and `time_zone='+00:00'`.
+
+RED command:
+
+```text
+$ go test ./internal/storage/mysql -run TestNormalizeDSNEnforcesUTCTimeSemantics
+# github.com/snailGoing/CloudBook/internal/storage/mysql [github.com/snailGoing/CloudBook/internal/storage/mysql.test]
+internal/storage/mysql/cluster_test.go:13:21: undefined: normalizeDSN
+FAIL    github.com/snailGoing/CloudBook/internal/storage/mysql [build failed]
+FAIL
+```
+
+GREEN command:
+
+```text
+$ go test ./internal/storage/mysql -run TestNormalizeDSNEnforcesUTCTimeSemantics
+ok      github.com/snailGoing/CloudBook/internal/storage/mysql    0.693s
+```
+
+Storage suite:
+
+```text
+$ go test ./internal/storage/mysql
+ok      github.com/snailGoing/CloudBook/internal/storage/mysql    0.388s
+```
+
+Full suite:
+
+```text
+$ go test ./...
+?       github.com/snailGoing/CloudBook/cmd/bookshelf-migrate     [no test files]
+ok      github.com/snailGoing/CloudBook/internal/config    (cached)
+ok      github.com/snailGoing/CloudBook/internal/domain    (cached)
+ok      github.com/snailGoing/CloudBook/internal/routing   (cached)
+?       github.com/snailGoing/CloudBook/internal/sync     [no test files]
+ok      github.com/snailGoing/CloudBook/internal/storage/mysql    (cached)
+```
+
+Race suite:
+
+```text
+$ go test -race ./...
+?       github.com/snailGoing/CloudBook/cmd/bookshelf-migrate     [no test files]
+ok      github.com/snailGoing/CloudBook/internal/config    (cached)
+ok      github.com/snailGoing/CloudBook/internal/domain    (cached)
+ok      github.com/snailGoing/CloudBook/internal/routing   (cached)
+?       github.com/snailGoing/CloudBook/internal/sync     [no test files]
+ok      github.com/snailGoing/CloudBook/internal/storage/mysql    1.521s
+```
+
+Module tidy:
+
+```text
+$ go mod tidy
+```
+
+`go mod tidy` exited successfully without output.

@@ -5,8 +5,9 @@ import (
 	"database/sql"
 	"fmt"
 	"strings"
+	"time"
 
-	_ "github.com/go-sql-driver/mysql"
+	mysqldriver "github.com/go-sql-driver/mysql"
 	"github.com/snailGoing/CloudBook/internal/config"
 )
 
@@ -23,7 +24,12 @@ func OpenClusters(ctx context.Context, cfg config.Config) (map[string]*sql.DB, e
 			closeClusters(clusters)
 			return nil, fmt.Errorf("open cluster %s: missing DSN", clusterID)
 		}
-		db, err := sql.Open("mysql", dsn)
+		normalizedDSN, err := normalizeDSN(dsn)
+		if err != nil {
+			closeClusters(clusters)
+			return nil, fmt.Errorf("open cluster %s: parse DSN: %w", clusterID, err)
+		}
+		db, err := sql.Open("mysql", normalizedDSN)
 		if err != nil {
 			closeClusters(clusters)
 			return nil, fmt.Errorf("open cluster %s: %w", clusterID, err)
@@ -40,6 +46,20 @@ func OpenClusters(ctx context.Context, cfg config.Config) (map[string]*sql.DB, e
 		clusters[clusterID] = db
 	}
 	return clusters, nil
+}
+
+func normalizeDSN(dsn string) (string, error) {
+	config, err := mysqldriver.ParseDSN(dsn)
+	if err != nil {
+		return "", err
+	}
+	config.ParseTime = true
+	config.Loc = time.UTC
+	if config.Params == nil {
+		config.Params = make(map[string]string)
+	}
+	config.Params["time_zone"] = "'+00:00'"
+	return config.FormatDSN(), nil
 }
 
 // CloseClusters closes every pool returned by OpenClusters and returns the
