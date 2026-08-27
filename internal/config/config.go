@@ -19,25 +19,71 @@ const (
 type Config struct {
 	Environment          string
 	TrustedHeaders       bool
+	HTTPAddr             string
 	ClusterDSNs          map[string]string
 	SlotMap              [256]string
 	MySQLMaxOpenConns    int
 	MySQLMaxIdleConns    int
 	MySQLConnMaxLifetime time.Duration
 	MySQLConnMaxIdleTime time.Duration
+	RedisAddr            string
+	RedisUsername        string
+	RedisPassword        string
+	RedisDB              int
+	KafkaBrokers         []string
+	RelayLeaseDuration   time.Duration
+	RelayPollInterval    time.Duration
+	RelayBatchSize       int
+	RelayMaxRetries      uint16
+	RelayInitialBackoff  time.Duration
+	RelayMaxBackoff      time.Duration
 	ShutdownTimeout      time.Duration
 }
 
-// Load reads environment variables and rejects unsafe or incomplete startup
-// configuration. ENV=test is the only mode that may omit MySQL DSNs.
+// Load reads every shared setting and requires all service endpoints. It is
+// useful for validation tests; commands use their process-specific loaders.
 func Load() (Config, error) {
+	return load(requirements{redis: true, kafka: true})
+}
+
+// LoadAPI loads API settings without making Kafka an API dependency.
+func LoadAPI() (Config, error) {
+	return load(requirements{redis: true})
+}
+
+// LoadRelay loads Relay settings without making Redis a Relay dependency.
+func LoadRelay() (Config, error) {
+	return load(requirements{kafka: true})
+}
+
+// LoadMigration loads only settings required to migrate the MySQL clusters.
+func LoadMigration() (Config, error) {
+	return load(requirements{})
+}
+
+type requirements struct {
+	redis bool
+	kafka bool
+}
+
+func load(required requirements) (Config, error) {
 	cfg := Config{
 		Environment:          valueOrDefault("ENV", "development"),
+		HTTPAddr:             valueOrDefault("HTTP_ADDR", ":8080"),
 		ClusterDSNs:          map[string]string{cluster0: os.Getenv("MYSQL_CLUSTER_0_DSN"), cluster1: os.Getenv("MYSQL_CLUSTER_1_DSN")},
 		MySQLMaxOpenConns:    40,
 		MySQLMaxIdleConns:    20,
 		MySQLConnMaxLifetime: 30 * time.Minute,
 		MySQLConnMaxIdleTime: 5 * time.Minute,
+		RedisAddr:            strings.TrimSpace(os.Getenv("REDIS_ADDR")),
+		RedisUsername:        strings.TrimSpace(os.Getenv("REDIS_USERNAME")),
+		RedisPassword:        os.Getenv("REDIS_PASSWORD"),
+		RelayLeaseDuration:   30 * time.Second,
+		RelayPollInterval:    time.Second,
+		RelayBatchSize:       100,
+		RelayMaxRetries:      5,
+		RelayInitialBackoff:  time.Second,
+		RelayMaxBackoff:      time.Minute,
 		ShutdownTimeout:      20 * time.Second,
 	}
 
@@ -54,6 +100,15 @@ func Load() (Config, error) {
 				return Config{}, fmt.Errorf("MYSQL_CLUSTER_%s_DSN is required outside test mode", clusterID)
 			}
 		}
+		if required.redis && cfg.RedisAddr == "" {
+			return Config{}, fmt.Errorf("REDIS_ADDR is required outside test mode")
+		}
+	}
+	if cfg.KafkaBrokers, err = commaSeparatedValue("KAFKA_BROKERS", os.Getenv("KAFKA_BROKERS")); err != nil {
+		return Config{}, err
+	}
+	if cfg.Environment != "test" && required.kafka && len(cfg.KafkaBrokers) == 0 {
+		return Config{}, fmt.Errorf("KAFKA_BROKERS is required outside test mode")
 	}
 	if cfg.SlotMap, err = slotMapValue(os.Getenv("SLOT_MAP")); err != nil {
 		return Config{}, err
@@ -73,11 +128,50 @@ func Load() (Config, error) {
 	if cfg.MySQLConnMaxIdleTime, err = positiveDurationValue("MYSQL_CONN_MAX_IDLE_TIME", cfg.MySQLConnMaxIdleTime); err != nil {
 		return Config{}, err
 	}
+	if cfg.RedisDB, err = nonNegativeIntValue("REDIS_DB", 0); err != nil {
+		return Config{}, err
+	}
+	if cfg.RelayLeaseDuration, err = positiveDurationValue("RELAY_LEASE_DURATION", cfg.RelayLeaseDuration); err != nil {
+		return Config{}, err
+	}
+	if cfg.RelayPollInterval, err = positiveDurationValue("RELAY_POLL_INTERVAL", cfg.RelayPollInterval); err != nil {
+		return Config{}, err
+	}
+	if cfg.RelayBatchSize, err = positiveIntValue("RELAY_BATCH_SIZE", cfg.RelayBatchSize); err != nil {
+		return Config{}, err
+	}
+	if cfg.RelayMaxRetries, err = positiveUint16Value("RELAY_MAX_RETRIES", cfg.RelayMaxRetries); err != nil {
+		return Config{}, err
+	}
+	if cfg.RelayInitialBackoff, err = positiveDurationValue("RELAY_INITIAL_BACKOFF", cfg.RelayInitialBackoff); err != nil {
+		return Config{}, err
+	}
+	if cfg.RelayMaxBackoff, err = positiveDurationValue("RELAY_MAX_BACKOFF", cfg.RelayMaxBackoff); err != nil {
+		return Config{}, err
+	}
+	if cfg.RelayMaxBackoff < cfg.RelayInitialBackoff {
+		return Config{}, fmt.Errorf("RELAY_MAX_BACKOFF must not be shorter than RELAY_INITIAL_BACKOFF")
+	}
 	if cfg.ShutdownTimeout, err = positiveDurationValue("SHUTDOWN_TIMEOUT", cfg.ShutdownTimeout); err != nil {
 		return Config{}, err
 	}
 
 	return cfg, nil
+}
+
+func commaSeparatedValue(name, value string) ([]string, error) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return nil, nil
+	}
+	parts := strings.Split(value, ",")
+	for index := range parts {
+		parts[index] = strings.TrimSpace(parts[index])
+		if parts[index] == "" {
+			return nil, fmt.Errorf("%s must contain only non-empty values", name)
+		}
+	}
+	return parts, nil
 }
 
 func valueOrDefault(name, fallback string) string {
@@ -109,6 +203,30 @@ func positiveIntValue(name string, fallback int) (int, error) {
 		return 0, fmt.Errorf("%s must be a positive integer", name)
 	}
 	return parsed, nil
+}
+
+func nonNegativeIntValue(name string, fallback int) (int, error) {
+	value := strings.TrimSpace(os.Getenv(name))
+	if value == "" {
+		return fallback, nil
+	}
+	parsed, err := strconv.Atoi(value)
+	if err != nil || parsed < 0 {
+		return 0, fmt.Errorf("%s must be a non-negative integer", name)
+	}
+	return parsed, nil
+}
+
+func positiveUint16Value(name string, fallback uint16) (uint16, error) {
+	value := strings.TrimSpace(os.Getenv(name))
+	if value == "" {
+		return fallback, nil
+	}
+	parsed, err := strconv.ParseUint(value, 10, 16)
+	if err != nil || parsed == 0 {
+		return 0, fmt.Errorf("%s must be a positive uint16", name)
+	}
+	return uint16(parsed), nil
 }
 
 func positiveDurationValue(name string, fallback time.Duration) (time.Duration, error) {
