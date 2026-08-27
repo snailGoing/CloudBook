@@ -6,7 +6,6 @@ import "errors"
 var (
 	ErrInvalidUpload        = errors.New("invalid upload request")
 	ErrInvalidDeviceID      = errors.New("invalid device ID")
-	ErrInvalidOperationID   = errors.New("invalid operation ID")
 	ErrDuplicateOperationID = errors.New("duplicate operation ID")
 	ErrInvalidTimestamp     = errors.New("invalid timestamp")
 )

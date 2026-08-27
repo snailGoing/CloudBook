@@ -89,6 +89,9 @@ func sameDesiredContent(left, right NormalizedItem) bool {
 
 func mergeOne(states map[uint64]BookState, deviceID string, item NormalizedItem) (ItemStatus, bool) {
 	state, exists := states[item.BookID]
+	if item.Type == UpdateProgress && (!exists || !hasMetadata(state)) {
+		return InvalidPosition, false
+	}
 	if exists && item.EffectiveChangedAtMS < state.LastChangedAtMS {
 		return MergedServerWins, false
 	}
@@ -97,9 +100,6 @@ func mergeOne(states map[uint64]BookState, deviceID string, item NormalizedItem)
 			return NoChange, false
 		}
 		return InvalidTimestamp, false
-	}
-	if item.Type == UpdateProgress && (!exists || !hasMetadata(state)) {
-		return InvalidPosition, false
 	}
 	if item.Type == Remove && !exists {
 		return NoChange, false

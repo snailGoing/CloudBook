@@ -29,7 +29,7 @@ func NormalizeUpload(req UploadRequest, receivedAt time.Time) (NormalizedUpload,
 	seenOperationIDs := make(map[string]struct{}, len(req.Items))
 	for _, item := range req.Items {
 		if !isCanonicalUUID(item.OpID) {
-			return NormalizedUpload{}, ErrInvalidOperationID
+			continue
 		}
 		if _, exists := seenOperationIDs[item.OpID]; exists {
 			return NormalizedUpload{}, ErrDuplicateOperationID
@@ -46,6 +46,10 @@ func NormalizeUpload(req UploadRequest, receivedAt time.Time) (NormalizedUpload,
 		Results:      make([]ItemResult, 0),
 	}
 	for index, item := range req.Items {
+		if !isCanonicalUUID(item.OpID) {
+			normalized.Results = append(normalized.Results, ItemResult{OriginalIndex: index, OpID: item.OpID, Status: InvalidPosition})
+			continue
+		}
 		effectiveChangedAtMS, err := EffectiveTime(item.ChangedAtMS, req.ClientNowMS, receivedAtMS)
 		if err != nil {
 			normalized.Results = append(normalized.Results, ItemResult{OriginalIndex: index, OpID: item.OpID, Status: InvalidTimestamp})

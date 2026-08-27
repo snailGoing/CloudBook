@@ -38,6 +38,29 @@ func TestMergeRejectsProgressWithoutExistingMetadataInsteadOfCreatingPartialBook
 	}
 }
 
+func TestMergeRejectsMetadataLessProgressAtEqualTimestampBeforeNoChangeComparison(t *testing.T) {
+	progress := normalizedProgress(7, 4_000)
+	current := map[uint64]domain.BookState{7: {
+		BookID:          7,
+		HasProgress:     true,
+		ChapterID:       4,
+		ChapterOrder:    10,
+		ContentVersion:  3,
+		AnchorID:        "paragraph-7",
+		AnchorOffset:    13,
+		PercentBP:       3_000,
+		LastChangedAtMS: 4_000,
+	}}
+
+	out := domain.MergeBatch(current, progress)
+	if len(out.Results) != 1 || out.Results[0].Status != domain.InvalidPosition {
+		t.Fatalf("Results = %#v, want INVALID_POSITION", out.Results)
+	}
+	if len(out.Changed) != 0 {
+		t.Fatalf("Changed = %#v, want no invalid state rewrite", out.Changed)
+	}
+}
+
 func TestMergeAppliesAddAndPreservesExistingProgress(t *testing.T) {
 	current := map[uint64]domain.BookState{7: stateWithProgress(7, 3_000)}
 	upload := normalizedAdd(7, 4_000, "New title", "New author")
@@ -115,6 +138,24 @@ func TestMergeRejectsEqualTimestampConflictWithoutRequestOrderWinner(t *testing.
 	}
 	if len(out.Changed) != 0 {
 		t.Fatalf("Changed = %#v, want no request-order winner", out.Changed)
+	}
+}
+
+func TestMergeCoalescesIdenticalEqualTimestampOperationsIntoOneChangedState(t *testing.T) {
+	upload := domain.NormalizedUpload{
+		DeviceID: testDeviceID,
+		Items: []domain.NormalizedItem{
+			addItem(0, 7, 4_000, "Title", "Author"),
+			addItem(1, 7, 4_000, "Title", "Author"),
+		},
+	}
+
+	out := domain.MergeBatch(nil, upload)
+	if len(out.Results) != 2 || out.Results[0].Status != domain.AppliedClientWins || out.Results[1].Status != domain.AppliedClientWins {
+		t.Fatalf("Results = %#v, want both identical operations applied", out.Results)
+	}
+	if len(out.Changed) != 1 || out.Changed[0].BookID != 7 || !out.Changed[0].OnShelf || out.Changed[0].BookName != "Title" {
+		t.Fatalf("Changed = %#v, want one created shelf state", out.Changed)
 	}
 }
 

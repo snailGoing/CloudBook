@@ -102,6 +102,25 @@ func TestNormalizeRejectsDuplicateOperationIDsBeforePartialProcessing(t *testing
 	}
 }
 
+func TestNormalizeKeepsValidSiblingWhenMalformedOperationIDCannotBeCorrelated(t *testing.T) {
+	req := validUpdateRequest()
+	malformed := req.Items[0]
+	malformed.OpID = "not-a-canonical-uuid"
+	malformed.BookID = 8
+	req.Items = []domain.UploadItem{malformed, req.Items[0]}
+
+	got, err := domain.NormalizeUpload(req, time.UnixMilli(120_000))
+	if err != nil {
+		t.Fatalf("NormalizeUpload() error = %v, want valid sibling to continue", err)
+	}
+	if len(got.Items) != 1 || got.Items[0].OpID != "00000000-0000-4000-8000-000000000011" {
+		t.Fatalf("NormalizeUpload().Items = %#v, want only the valid sibling", got.Items)
+	}
+	if len(got.Results) != 1 || got.Results[0].OriginalIndex != 0 || got.Results[0].OpID != "not-a-canonical-uuid" || got.Results[0].Status != domain.InvalidPosition {
+		t.Fatalf("NormalizeUpload().Results = %#v, want INVALID_POSITION for malformed operation ID", got.Results)
+	}
+}
+
 func validUpdateRequest() domain.UploadRequest {
 	return domain.UploadRequest{
 		CacheVersion: 4,
