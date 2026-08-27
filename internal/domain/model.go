@@ -1,13 +1,19 @@
 // Package domain contains infrastructure-free bookshelf synchronization rules.
 package domain
 
-import "errors"
+import (
+	"errors"
+	"time"
+)
 
 var (
 	ErrInvalidUpload        = errors.New("invalid upload request")
 	ErrInvalidDeviceID      = errors.New("invalid device ID")
 	ErrDuplicateOperationID = errors.New("duplicate operation ID")
 	ErrInvalidTimestamp     = errors.New("invalid timestamp")
+	ErrCacheVersionStale    = errors.New("cache version stale")
+	ErrSyncBusy             = errors.New("sync busy")
+	ErrCommitUnknown        = errors.New("commit result unknown")
 	ErrSyncSessionExpired   = errors.New("sync session expired")
 	ErrSyncSessionForbidden = errors.New("sync session forbidden")
 	ErrSyncSessionCorrupted = errors.New("sync session corrupted")
@@ -131,6 +137,29 @@ type ItemResult struct {
 type MergeOutcome struct {
 	Results []ItemResult
 	Changed []BookState
+}
+
+// UploadOutcome is returned only after the upload transaction commits.
+type UploadOutcome struct {
+	CacheVersion uint64
+	Results      []ItemResult
+}
+
+// UUID is the binary UUID representation shared by MySQL and event publishers.
+type UUID [16]byte
+
+// OutboxEvent is a leased event ready for publication. Payload contains a
+// redacted state-change summary and never contains book metadata or position.
+type OutboxEvent struct {
+	EventID        UUID
+	SlotID         uint16
+	UserID         uint64
+	CacheVersion   uint64
+	TraceID        UUID
+	SourceDeviceID UUID
+	Payload        []byte
+	RetryCount     uint16
+	AvailableAt    time.Time
 }
 
 // SyncMode describes whether a pull is a full state projection or an
