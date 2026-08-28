@@ -43,7 +43,9 @@ export function queueProgress(state, input, dependencies = {}) {
   if (!knownBook(state, input.bookID) || !Number.isInteger(input.percentBP) || input.percentBP < 0 || input.percentBP > 10_000) {
     throw protocolError('INVALID_LOCAL_OPERATION');
   }
-  return appendOperation(state, {
+  const result = cloneState(state);
+  result.pending = result.pending.filter((operation) => operation.book_id !== input.bookID || operation.type !== 'UPDATE_PROGRESS');
+  result.pending.push({
     op_id: operationUUID(dependencies),
     book_id: input.bookID,
     type: 'UPDATE_PROGRESS',
@@ -55,6 +57,7 @@ export function queueProgress(state, input, dependencies = {}) {
     anchor_offset: 0,
     percent_bp: input.percentBP,
   });
+  return result;
 }
 
 export function queueRemove(state, input, dependencies = {}) {

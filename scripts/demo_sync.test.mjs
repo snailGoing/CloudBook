@@ -157,6 +157,37 @@ test('local operation builders queue valid immutable upload items', () => {
   assert.equal(removed.pending[2].book_id, '7001');
 });
 
+test('repeated progress changes keep only the latest pending operation per book', () => {
+  const initial = {
+    ...createEmptyState(),
+    books: { '7001': book('7001', '云端书架测试') },
+  };
+  const first = demoSync.queueProgress(initial, { bookID: '7001', percentBP: 1200 }, {
+    now: () => 1_700_000_000_100,
+    uuid: () => '11111111-1111-4111-8111-111111111111',
+  });
+  const latest = demoSync.queueProgress(first, { bookID: '7001', percentBP: 6400 }, {
+    now: () => 1_700_000_000_200,
+    uuid: () => '22222222-2222-4222-8222-222222222222',
+  });
+
+  assert.deepEqual(latest.pending, [{
+    op_id: '22222222-2222-4222-8222-222222222222',
+    book_id: '7001',
+    type: 'UPDATE_PROGRESS',
+    changed_at_ms: 1_700_000_000_200,
+    chapter_id: '1',
+    chapter_order: 1,
+    content_version: '1',
+    anchor_id: 'demo-progress',
+    anchor_offset: 0,
+    percent_bp: 6400,
+  }]);
+  assert.equal(first.pending.length, 1);
+  assert.equal(first.pending[0].percent_bp, 1200);
+  assert.deepEqual(initial.pending, []);
+});
+
 test('stale upload pulls once and retries the unchanged pending batch', async () => {
   const pending = addOperation('7001');
   const state = {
