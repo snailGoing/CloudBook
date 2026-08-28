@@ -1,4 +1,4 @@
-.PHONY: build test test-race test-integration up down migrate smoke
+.PHONY: build test test-identity test-race test-integration up down migrate smoke
 
 build:
 	mkdir -p bin
@@ -6,8 +6,11 @@ build:
 	go build -trimpath -o bin/outbox-relay ./cmd/outbox-relay
 	go build -trimpath -o bin/bookshelf-migrate ./cmd/bookshelf-migrate
 
-test:
+test: test-identity
 	go test -count=1 ./...
+
+test-identity:
+	bash scripts/check-repository-identity.sh
 
 test-race:
 	go test -race -count=1 ./...
