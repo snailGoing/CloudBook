@@ -4,6 +4,26 @@ export const DEVICE_IDS = Object.freeze({
 });
 
 const decimalPattern = /^(0|[1-9][0-9]*)$/;
+const draftBookNames = Object.freeze([
+  '雾中灯塔',
+  '山河来信',
+  '星海旅人',
+  '长街旧梦',
+  '风起云间',
+  '时间的回声',
+  '纸上远方',
+  '月光图书馆',
+]);
+const draftAuthors = Object.freeze([
+  '林川',
+  '苏遥',
+  '顾北辰',
+  '沈知夏',
+  '江晚晴',
+  '陆星河',
+  '程木',
+  '许清和',
+]);
 
 export function parseIdentity(search) {
   const parameters = new URLSearchParams(search);
@@ -22,6 +42,19 @@ export function storageKey(identity) {
 
 export function createEmptyState() {
   return { cacheVersion: null, books: {}, pending: [], lastSyncedAt: null };
+}
+
+export function createRandomBookDraft(dependencies = {}) {
+  const random = dependencies.random ?? Math.random;
+  const seed = dependencies.uuid?.() ?? globalThis.crypto?.randomUUID?.();
+  if (typeof random !== 'function' || typeof seed !== 'string' || seed.length === 0) {
+    throw protocolError('RANDOM_UNAVAILABLE');
+  }
+  return {
+    bookName: randomChoice(draftBookNames, random),
+    author: randomChoice(draftAuthors, random),
+    coverURI: `https://picsum.photos/seed/${encodeURIComponent(seed)}/320/480`,
+  };
 }
 
 export function queueAdd(state, input, dependencies = {}) {
@@ -92,6 +125,49 @@ export function applyPull(state, pull) {
     books,
     cacheVersion: pull.cacheVersion,
   };
+}
+
+export function listLocalBooks(state) {
+  const books = new Map(Object.entries(state.books).map(([id, book]) => [id, { ...book, pending: false }]));
+  for (const operation of state.pending) {
+    if (operation.type === 'ADD') {
+      books.set(operation.book_id, {
+        book_id: operation.book_id,
+        book_name: operation.book_name,
+        author: operation.author,
+        cover_uri: operation.cover_uri,
+        on_shelf: true,
+        percent_bp: 0,
+        last_op_type: 'ADD',
+        last_changed_at_ms: operation.changed_at_ms,
+        pending: true,
+      });
+      continue;
+    }
+    const book = books.get(operation.book_id);
+    if (!book) {
+      continue;
+    }
+    if (operation.type === 'UPDATE_PROGRESS') {
+      Object.assign(book, {
+        percent_bp: operation.percent_bp,
+        last_op_type: 'UPDATE_PROGRESS',
+        last_changed_at_ms: operation.changed_at_ms,
+        pending: true,
+      });
+    } else if (operation.type === 'REMOVE') {
+      Object.assign(book, {
+        on_shelf: false,
+        last_op_type: 'REMOVE',
+        last_changed_at_ms: operation.changed_at_ms,
+        pending: true,
+      });
+    }
+  }
+  return [...books.values()].sort((left, right) => {
+    const timeDifference = operationTimeForSort(right) - operationTimeForSort(left);
+    return timeDifference || left.book_name.localeCompare(right.book_name, 'zh-CN');
+  });
 }
 
 export async function synchronize(api, identity, state) {
@@ -230,6 +306,18 @@ function operationTime(dependencies) {
     throw protocolError('INVALID_LOCAL_OPERATION');
   }
   return timestamp;
+}
+
+function randomChoice(values, random) {
+  const value = random();
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value >= 1) {
+    throw protocolError('RANDOM_UNAVAILABLE');
+  }
+  return values[Math.floor(value * values.length)];
+}
+
+function operationTimeForSort(book) {
+  return Number.isSafeInteger(book.last_changed_at_ms) ? book.last_changed_at_ms : 0;
 }
 
 function validateUpload(upload) {

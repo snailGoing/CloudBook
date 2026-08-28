@@ -43,6 +43,28 @@ test('identity parser rejects unknown devices and noncanonical safe user IDs', (
   }
 });
 
+test('book drafts randomize metadata and use a unique Picsum cover seed', () => {
+  const randomValues = [0, 0, 0.999, 0.999];
+  const coverSeeds = [
+    '11111111-1111-4111-8111-111111111111',
+    '22222222-2222-4222-8222-222222222222',
+  ];
+  const dependencies = {
+    random: () => randomValues.shift(),
+    uuid: () => coverSeeds.shift(),
+  };
+
+  const first = demoSync.createRandomBookDraft(dependencies);
+  const second = demoSync.createRandomBookDraft(dependencies);
+
+  assert.ok(first.bookName);
+  assert.ok(first.author);
+  assert.notEqual(first.bookName, second.bookName);
+  assert.notEqual(first.author, second.author);
+  assert.equal(first.coverURI, 'https://picsum.photos/seed/11111111-1111-4111-8111-111111111111/320/480');
+  assert.equal(second.coverURI, 'https://picsum.photos/seed/22222222-2222-4222-8222-222222222222/320/480');
+});
+
 test('full pull replaces local books and delta tombstones remove books', () => {
   const original = {
     ...createEmptyState(),
@@ -65,6 +87,41 @@ test('full pull replaces local books and delta tombstones remove books', () => {
   });
   assert.deepEqual(Object.keys(delta.books), ['4']);
   assert.equal(delta.cacheVersion, '3');
+});
+
+test('local bookshelf orders cloud and pending books by latest operation time', () => {
+  const state = {
+    ...createEmptyState(),
+    books: {
+      '7001': { ...book('7001', '较早的云端书'), last_changed_at_ms: 1000 },
+      '7002': { ...book('7002', '较新的云端书'), last_changed_at_ms: 3000 },
+    },
+    pending: [
+      {
+        op_id: '11111111-1111-4111-8111-111111111111',
+        book_id: '7003',
+        type: 'ADD',
+        changed_at_ms: 2000,
+        book_name: '本地新增书',
+        author: '本地作者',
+        cover_uri: '',
+      },
+      {
+        op_id: '22222222-2222-4222-8222-222222222222',
+        book_id: '7001',
+        type: 'UPDATE_PROGRESS',
+        changed_at_ms: 4000,
+        percent_bp: 5200,
+      },
+    ],
+  };
+
+  const books = demoSync.listLocalBooks(state);
+
+  assert.deepEqual(books.map((entry) => entry.book_id), ['7001', '7002', '7003']);
+  assert.deepEqual(books.map((entry) => entry.last_changed_at_ms), [4000, 3000, 2000]);
+  assert.equal(books[0].percent_bp, 5200);
+  assert.equal(state.books['7001'].last_changed_at_ms, 1000);
 });
 
 test('synchronize collects every pull page before committing the final version', async () => {

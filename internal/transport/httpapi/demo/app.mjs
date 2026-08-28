@@ -1,6 +1,8 @@
 import {
   createAPI,
   createEmptyState,
+  createRandomBookDraft,
+  listLocalBooks,
   parseIdentity,
   queueAdd,
   queueProgress,
@@ -62,7 +64,7 @@ async function boot() {
   elements.peerButton.textContent = `设备 ${peer} ↗`;
   elements.peerButton.addEventListener('click', () => openPeer(peer));
   elements.syncButton.addEventListener('click', () => runSync());
-  elements.addButton.addEventListener('click', () => elements.bookDialog.showModal());
+  elements.addButton.addEventListener('click', openBookDialog);
   elements.closeDialog.addEventListener('click', () => elements.bookDialog.close());
   document.querySelector('#dialog-cancel').addEventListener('click', () => elements.bookDialog.close());
   elements.bookForm.addEventListener('submit', queueBook);
@@ -70,6 +72,14 @@ async function boot() {
   render();
   checkReadiness();
   await runSync();
+}
+
+function openBookDialog() {
+  const draft = createRandomBookDraft();
+  elements.nameInput.value = draft.bookName;
+  elements.authorInput.value = draft.author;
+  elements.coverInput.value = draft.coverURI;
+  elements.bookDialog.showModal();
 }
 
 function loadState(currentIdentity) {
@@ -160,7 +170,7 @@ function createBookID() {
 }
 
 function render() {
-  const books = visibleBooks();
+  const books = listLocalBooks(state);
   elements.bookList.replaceChildren();
   for (const entry of books) {
     elements.bookList.append(renderBook(entry));
@@ -170,44 +180,6 @@ function render() {
   elements.cacheVersion.textContent = state.cacheVersion ?? '未同步';
   elements.pendingCount.textContent = String(state.pending.length);
   elements.lastSynced.textContent = state.lastSyncedAt ? formatTime(state.lastSyncedAt) : '-';
-}
-
-function visibleBooks() {
-  const books = new Map(Object.entries(state.books).map(([id, book]) => [id, { ...book, pending: false }]));
-  for (const operation of state.pending) {
-    if (operation.type === 'ADD') {
-      books.set(operation.book_id, {
-        book_id: operation.book_id,
-        book_name: operation.book_name,
-        author: operation.author,
-        cover_uri: operation.cover_uri,
-        on_shelf: true,
-        percent_bp: 0,
-        last_op_type: 'ADD',
-        pending: true,
-      });
-      continue;
-    }
-    const book = books.get(operation.book_id);
-    if (!book) {
-      continue;
-    }
-    if (operation.type === 'UPDATE_PROGRESS') {
-      Object.assign(book, {
-        percent_bp: operation.percent_bp,
-        last_op_type: 'UPDATE_PROGRESS',
-        pending: true,
-      });
-    } else if (operation.type === 'REMOVE') {
-      Object.assign(book, { on_shelf: false, last_op_type: 'REMOVE', pending: true });
-    }
-  }
-  return [...books.values()].sort((left, right) => {
-    if (left.on_shelf !== right.on_shelf) {
-      return left.on_shelf ? -1 : 1;
-    }
-    return left.book_name.localeCompare(right.book_name, 'zh-CN');
-  });
 }
 
 function renderBook(book) {
