@@ -2,15 +2,135 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light">
   <title>CloudBook 双设备同步验证台</title>
   <link rel="stylesheet" href="/demo/app.css">
 </head>
 <body>
-  <main>
-    <h1>CloudBook</h1>
-    <p>双设备同步验证台正在加载。</p>
+  <div id="pull-indicator" class="pull-indicator" aria-hidden="true">
+    <span class="pull-icon">↓</span>
+    <span id="pull-label">下拉同步</span>
+  </div>
+
+  <header class="app-header">
+    <div class="header-inner">
+      <div class="brand">
+        <img src="/demo/default-cover.png" alt="" width="36" height="48">
+        <div>
+          <h1>CloudBook</h1>
+          <p>双设备同步验证台</p>
+        </div>
+      </div>
+      <div class="header-actions">
+        <button id="peer-button" class="quiet-button" type="button" title="打开另一设备">设备 B ↗</button>
+        <button id="sync-button" class="primary-button" type="button" title="立即同步">
+          <span class="sync-icon" aria-hidden="true">↻</span>
+          <span>同步</span>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <section class="identity-band" aria-label="当前设备身份">
+    <div class="identity-inner">
+      <span id="device-name" class="device-badge">设备 A</span>
+      <span class="identity-label">账号</span>
+      <code id="account-id">-</code>
+      <span id="connection-status" class="connection-status" data-state="checking">
+        <span class="status-dot" aria-hidden="true"></span>
+        <span id="connection-label">检查中</span>
+      </span>
+    </div>
+  </section>
+
+  <section class="sync-summary" aria-label="同步状态">
+    <div class="summary-inner">
+      <div><span>云端版本</span><strong id="cache-version">未同步</strong></div>
+      <div><span>待上传</span><strong id="pending-count">0</strong></div>
+      <div><span>最近同步</span><strong id="last-synced">-</strong></div>
+    </div>
+  </section>
+
+  <main class="content">
+    <div class="section-heading">
+      <div>
+        <h2>书架</h2>
+        <span id="book-count" class="book-count">0 本</span>
+      </div>
+      <button id="add-button" class="add-button" type="button" title="新增书籍">
+        <span aria-hidden="true">＋</span>
+        <span>新增</span>
+      </button>
+    </div>
+
+    <div id="empty-state" class="empty-state">
+      <img src="/demo/default-cover.png" alt="空书架" width="96" height="144">
+      <strong>书架为空</strong>
+    </div>
+    <ul id="book-list" class="book-list" aria-label="书架列表"></ul>
   </main>
+
+  <footer id="activity-status" class="activity-status" data-state="idle" aria-live="polite">
+    <span class="activity-mark" aria-hidden="true"></span>
+    <span id="activity-message">等待操作</span>
+    <code id="activity-code" hidden></code>
+  </footer>
+
+  <dialog id="book-dialog" class="book-dialog">
+    <form id="book-form" method="dialog">
+      <div class="dialog-heading">
+        <div>
+          <span class="dialog-kicker">设备本地操作</span>
+          <h2>新增书籍</h2>
+        </div>
+        <button id="dialog-close" class="icon-button" type="button" aria-label="关闭" title="关闭">×</button>
+      </div>
+      <label>
+        <span>书名</span>
+        <input id="book-name" name="book_name" maxlength="255" autocomplete="off" required>
+      </label>
+      <label>
+        <span>作者</span>
+        <input id="book-author" name="author" maxlength="255" autocomplete="off" required>
+      </label>
+      <label>
+        <span>封面地址</span>
+        <input id="book-cover" name="cover_uri" type="url" maxlength="512" inputmode="url" placeholder="https://">
+      </label>
+      <div class="dialog-actions">
+        <button id="dialog-cancel" class="quiet-button" type="button">取消</button>
+        <button class="primary-button" type="submit">加入书架</button>
+      </div>
+    </form>
+  </dialog>
+
+  <template id="book-template">
+    <li class="book-row">
+      <img class="book-cover" alt="" width="64" height="96">
+      <div class="book-main">
+        <div class="book-title-line">
+          <div>
+            <h3 class="book-title"></h3>
+            <p class="book-author"></p>
+          </div>
+          <span class="pending-badge" hidden>待上传</span>
+        </div>
+        <div class="progress-line">
+          <label>
+            <span>阅读进度</span>
+            <input class="progress-input" type="range" min="0" max="10000" step="100" value="0">
+          </label>
+          <output class="progress-value">0%</output>
+        </div>
+        <div class="book-meta">
+          <span class="last-operation">新增</span>
+          <button class="delete-button" type="button" aria-label="删除书籍" title="删除书籍">×</button>
+        </div>
+      </div>
+    </li>
+  </template>
+
   <script type="module" src="/demo/app.mjs"></script>
 </body>
 </html>

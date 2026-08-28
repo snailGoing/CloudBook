@@ -208,6 +208,38 @@ func TestDemoUIRequiresEnableOptionAndServesEmbeddedAssets(t *testing.T) {
 	}
 }
 
+func TestDemoDocumentExposesAccessibleDualDeviceWorkflow(t *testing.T) {
+	t.Parallel()
+	handler := httpapi.NewHandler(&fakeService{}, httpapi.NewIdentityProvider(false), observability.NewMetrics(), httpapi.WithDemoUI(true))
+	document := serve(handler, httptest.NewRequest(http.MethodGet, "/demo?device=A&user_id=9000000000001", nil))
+	if document.Code != http.StatusOK {
+		t.Fatalf("GET /demo status = %d, want 200", document.Code)
+	}
+	for _, fragment := range []string{
+		`name="viewport"`,
+		`id="device-name"`,
+		`id="account-id"`,
+		`id="sync-button"`,
+		`id="peer-button"`,
+		`id="book-list"`,
+		`id="add-button"`,
+		`id="book-dialog"`,
+		`id="activity-status"`,
+		`type="module"`,
+	} {
+		if !strings.Contains(document.Body.String(), fragment) {
+			t.Fatalf("GET /demo body missing %q", fragment)
+		}
+	}
+
+	stylesheet := serve(handler, httptest.NewRequest(http.MethodGet, "/demo/app.css", nil))
+	for _, behavior := range []string{"@media (max-width: 640px)", "@media (prefers-reduced-motion: reduce)", "touch-action", "safe-area-inset-bottom"} {
+		if !strings.Contains(stylesheet.Body.String(), behavior) {
+			t.Fatalf("demo stylesheet missing responsive behavior %q", behavior)
+		}
+	}
+}
+
 func TestStorageFailuresBecomeUnavailableAndOnlyRedisIncrementsRedisMetric(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {
