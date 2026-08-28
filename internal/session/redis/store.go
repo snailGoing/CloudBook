@@ -82,7 +82,9 @@ func (s *Store) Create(ctx context.Context, identity domain.Identity, projection
 	}); err != nil {
 		return domain.PullPage{}, fmt.Errorf("create pull session: %w", err)
 	}
-	return makePage(syncID, 1, pages[0], len(pages), projection.TargetVersion), nil
+	first := makePage(syncID, 1, pages[0], len(pages), projection.TargetVersion)
+	first.SessionBytes = total
+	return first, nil
 }
 
 // Next advances a session by one page, or returns the immediately previous

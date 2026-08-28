@@ -13,6 +13,7 @@ import (
 	"github.com/snailGoing/CloudBook/internal/config"
 	"github.com/snailGoing/CloudBook/internal/domain"
 	"github.com/snailGoing/CloudBook/internal/observability"
+	mysqlstore "github.com/snailGoing/CloudBook/internal/storage/mysql"
 	shelfsync "github.com/snailGoing/CloudBook/internal/sync"
 	"github.com/snailGoing/CloudBook/internal/transport/httpapi"
 )
@@ -32,6 +33,9 @@ func TestRunClosesClustersWhenRedisStartupFails(t *testing.T) {
 	err := run(context.Background(), testConfig(), deps)
 	if !errors.Is(err, wantErr) {
 		t.Fatalf("run() error = %v, want %v", err, wantErr)
+	}
+	if got := observability.ProcessErrorCodeOf(err); got != observability.ProcessErrorRedis {
+		t.Fatalf("run() error category = %q, want %q", got, observability.ProcessErrorRedis)
 	}
 	if closedClusters != 1 {
 		t.Fatalf("cluster close calls = %d, want 1", closedClusters)
@@ -54,6 +58,9 @@ func TestRunWiresExactReadinessAndFailClosedIdentity(t *testing.T) {
 	}
 	redis := &fakeRedisConnection{}
 	var checks []observability.Readiness
+	var metricPools map[string]*sql.DB
+	var repositoryObserver mysqlstore.Observer
+	var wiredMetrics *observability.Metrics
 	var identity httpapi.IdentityProvider
 	started := make(chan struct{})
 	deps := testDependencies()
@@ -63,9 +70,15 @@ func TestRunWiresExactReadinessAndFailClosedIdentity(t *testing.T) {
 	deps.openRedis = func(context.Context, config.Config) (redisConnection, shelfsync.SessionStore, error) {
 		return redis, fakeSessions{}, nil
 	}
-	deps.newMetrics = func(got ...observability.Readiness) *observability.Metrics {
+	deps.newMetrics = func(got []observability.Readiness, pools map[string]*sql.DB) *observability.Metrics {
 		checks = append(checks, got...)
-		return observability.NewMetrics()
+		metricPools = pools
+		wiredMetrics = observability.NewMetrics()
+		return wiredMetrics
+	}
+	deps.newRepository = func(observer mysqlstore.Observer) shelfsync.Repository {
+		repositoryObserver = observer
+		return mysqlstore.NewRepository()
 	}
 	deps.newHandler = func(_ apiSyncService, got httpapi.IdentityProvider, _ *observability.Metrics) http.Handler {
 		identity = got
@@ -102,6 +115,12 @@ func TestRunWiresExactReadinessAndFailClosedIdentity(t *testing.T) {
 		if err := mock.ExpectationsWereMet(); err != nil {
 			t.Fatalf("writer %d readiness: %v", index, err)
 		}
+	}
+	if metricPools["0"] != writers["0"] || metricPools["1"] != writers["1"] {
+		t.Fatalf("metric pools = %#v, want both opened writers", metricPools)
+	}
+	if repositoryObserver != wiredMetrics {
+		t.Fatalf("repository observer = %T, want process metrics %p", repositoryObserver, wiredMetrics)
 	}
 	if redis.readyCalls != 1 {
 		t.Fatalf("Redis readiness calls = %d, want 1", redis.readyCalls)
@@ -213,8 +232,11 @@ func testDependencies() dependencies {
 		openRedis: func(context.Context, config.Config) (redisConnection, shelfsync.SessionStore, error) {
 			return &fakeRedisConnection{}, fakeSessions{}, nil
 		},
-		newMetrics: func(checks ...observability.Readiness) *observability.Metrics {
-			return observability.NewMetrics(observability.WithReadiness(checks...))
+		newMetrics: func(checks []observability.Readiness, pools map[string]*sql.DB) *observability.Metrics {
+			return observability.NewMetrics(observability.WithReadiness(checks...), observability.WithMySQLPools(pools))
+		},
+		newRepository: func(observer mysqlstore.Observer) shelfsync.Repository {
+			return mysqlstore.NewRepository(mysqlstore.WithObserver(observer))
 		},
 		newHandler: func(service apiSyncService, identity httpapi.IdentityProvider, metrics *observability.Metrics) http.Handler {
 			return httpapi.NewHandler(service, identity, metrics)

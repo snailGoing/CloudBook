@@ -17,27 +17,32 @@ const (
 // Config contains the shared process settings required to connect to both
 // bookshelf MySQL clusters and route user slots between them.
 type Config struct {
-	Environment          string
-	TrustedHeaders       bool
-	HTTPAddr             string
-	ClusterDSNs          map[string]string
-	SlotMap              [256]string
-	MySQLMaxOpenConns    int
-	MySQLMaxIdleConns    int
-	MySQLConnMaxLifetime time.Duration
-	MySQLConnMaxIdleTime time.Duration
-	RedisAddr            string
-	RedisUsername        string
-	RedisPassword        string
-	RedisDB              int
-	KafkaBrokers         []string
-	RelayLeaseDuration   time.Duration
-	RelayPollInterval    time.Duration
-	RelayBatchSize       int
-	RelayMaxRetries      uint16
-	RelayInitialBackoff  time.Duration
-	RelayMaxBackoff      time.Duration
-	ShutdownTimeout      time.Duration
+	Environment                 string
+	TrustedHeaders              bool
+	HTTPAddr                    string
+	ClusterDSNs                 map[string]string
+	SlotMap                     [256]string
+	MySQLMaxOpenConns           int
+	MySQLMaxIdleConns           int
+	MySQLConnMaxLifetime        time.Duration
+	MySQLConnMaxIdleTime        time.Duration
+	RedisAddr                   string
+	RedisUsername               string
+	RedisPassword               string
+	RedisDB                     int
+	KafkaBrokers                []string
+	KafkaPublishTimeout         time.Duration
+	KafkaTopicPartitions        int
+	KafkaTopicRetention         time.Duration
+	KafkaTopicReplicationFactor int
+	RelayHTTPAddr               string
+	RelayLeaseDuration          time.Duration
+	RelayPollInterval           time.Duration
+	RelayBatchSize              int
+	RelayMaxRetries             uint16
+	RelayInitialBackoff         time.Duration
+	RelayMaxBackoff             time.Duration
+	ShutdownTimeout             time.Duration
 }
 
 // Load reads every shared setting and requires all service endpoints. It is
@@ -143,6 +148,14 @@ func loadAPI(cfg Config) (Config, error) {
 }
 
 func loadRelay(cfg Config) (Config, error) {
+	cfg.RelayHTTPAddr = valueOrDefault("RELAY_HTTP_ADDR", ":8081")
+	cfg.KafkaPublishTimeout = 5 * time.Second
+	cfg.KafkaTopicPartitions = 8
+	cfg.KafkaTopicRetention = 7 * 24 * time.Hour
+	cfg.KafkaTopicReplicationFactor = 1
+	if cfg.Environment == "production" {
+		cfg.KafkaTopicReplicationFactor = 3
+	}
 	cfg.RelayLeaseDuration = 30 * time.Second
 	cfg.RelayPollInterval = time.Second
 	cfg.RelayBatchSize = 100
@@ -156,6 +169,24 @@ func loadRelay(cfg Config) (Config, error) {
 	}
 	if cfg.Environment != "test" && len(cfg.KafkaBrokers) == 0 {
 		return Config{}, fmt.Errorf("KAFKA_BROKERS is required outside test mode")
+	}
+	if cfg.KafkaPublishTimeout, err = positiveDurationValue("KAFKA_PUBLISH_TIMEOUT", cfg.KafkaPublishTimeout); err != nil {
+		return Config{}, err
+	}
+	if cfg.KafkaTopicPartitions, err = positiveIntValue("KAFKA_TOPIC_PARTITIONS", cfg.KafkaTopicPartitions); err != nil {
+		return Config{}, err
+	}
+	if cfg.KafkaTopicRetention, err = positiveDurationValue("KAFKA_TOPIC_RETENTION", cfg.KafkaTopicRetention); err != nil {
+		return Config{}, err
+	}
+	if cfg.KafkaTopicReplicationFactor, err = positiveIntValue("KAFKA_TOPIC_REPLICATION_FACTOR", cfg.KafkaTopicReplicationFactor); err != nil {
+		return Config{}, err
+	}
+	if cfg.KafkaTopicPartitions > int(^uint32(0)>>1) {
+		return Config{}, fmt.Errorf("KAFKA_TOPIC_PARTITIONS exceeds int32")
+	}
+	if cfg.KafkaTopicReplicationFactor > int(^uint16(0)>>1) {
+		return Config{}, fmt.Errorf("KAFKA_TOPIC_REPLICATION_FACTOR exceeds int16")
 	}
 	if cfg.RelayLeaseDuration, err = positiveDurationValue("RELAY_LEASE_DURATION", cfg.RelayLeaseDuration); err != nil {
 		return Config{}, err
@@ -177,6 +208,9 @@ func loadRelay(cfg Config) (Config, error) {
 	}
 	if cfg.RelayMaxBackoff < cfg.RelayInitialBackoff {
 		return Config{}, fmt.Errorf("RELAY_MAX_BACKOFF must not be shorter than RELAY_INITIAL_BACKOFF")
+	}
+	if cfg.KafkaPublishTimeout > (time.Duration(1<<63-1)/2) || cfg.RelayLeaseDuration <= 2*cfg.KafkaPublishTimeout {
+		return Config{}, fmt.Errorf("RELAY_LEASE_DURATION must exceed two topic publish timeouts")
 	}
 	return cfg, nil
 }

@@ -1,8 +1,9 @@
-local metadata = redis.call('HMGET', KEYS[1], 'user_id', 'device_id', 'page_count', 'last_served_page', 'mode', 'target_version')
-
-if metadata[1] == false then
+if redis.call('EXISTS', KEYS[1]) == 0 then
   return {'EXPIRED'}
 end
+
+local metadata = redis.call('HMGET', KEYS[1], 'user_id', 'device_id', 'page_count', 'last_served_page', 'mode', 'target_version')
+
 for i = 1, 6 do
   if metadata[i] == false then
     return {'CORRUPTED'}

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"strconv"
+	"time"
 
 	"github.com/snailGoing/CloudBook/internal/domain"
 	"github.com/snailGoing/CloudBook/internal/routing"
@@ -14,11 +15,33 @@ import (
 
 // Repository is connectionless. The caller supplies the selected writer in
 // routing.Route for each operation.
-type Repository struct{}
+type Repository struct {
+	observer Observer
+}
+
+// Observer receives storage timing and ambiguous-commit signals.
+type Observer interface {
+	ObserveMySQLTransaction(string, time.Duration)
+	ObserveCommitUnknown(string)
+}
+
+// RepositoryOption configures a Repository.
+type RepositoryOption func(*Repository)
+
+// WithObserver attaches storage metrics without coupling storage to Prometheus.
+func WithObserver(observer Observer) RepositoryOption {
+	return func(repository *Repository) { repository.observer = observer }
+}
 
 // NewRepository returns a connectionless bookshelf storage repository.
-func NewRepository() *Repository {
-	return &Repository{}
+func NewRepository(options ...RepositoryOption) *Repository {
+	repository := &Repository{}
+	for _, option := range options {
+		if option != nil {
+			option(repository)
+		}
+	}
+	return repository
 }
 
 // EnsureAccount lazily creates the version-clock row used by a user's pull
@@ -42,6 +65,8 @@ func (r *Repository) LoadPull(ctx context.Context, route routing.Route, userID u
 	if route.Writer == nil {
 		return domain.PullProjection{}, fmt.Errorf("load pull: nil writer")
 	}
+	started := time.Now()
+	defer r.observeTransaction("pull", started)
 	tx, err := route.Writer.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
 		return domain.PullProjection{}, fmt.Errorf("begin pull snapshot: %w", err)
@@ -86,6 +111,18 @@ func (r *Repository) LoadPull(ctx context.Context, route routing.Route, userID u
 	}
 	committed = true
 	return projection, nil
+}
+
+func (r *Repository) observeTransaction(operation string, started time.Time) {
+	if r != nil && r.observer != nil {
+		r.observer.ObserveMySQLTransaction(operation, time.Since(started))
+	}
+}
+
+func (r *Repository) observeCommitUnknown(operation string) {
+	if r != nil && r.observer != nil {
+		r.observer.ObserveCommitUnknown(operation)
+	}
 }
 
 func pullMode(clientVersion *uint64, targetVersion, minRetainedVersion uint64) domain.SyncMode {

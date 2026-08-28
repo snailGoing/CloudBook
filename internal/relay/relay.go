@@ -39,13 +39,20 @@ func (systemClock) Now() time.Time { return time.Now().UTC() }
 // performed with a MySQL transaction or lock held.
 type OutboxStore interface {
 	Claim(context.Context, routing.Route, time.Time, time.Time, int) ([]domain.OutboxEvent, error)
-	MarkSent(context.Context, routing.Route, domain.UUID, time.Time) error
-	MarkFailed(context.Context, routing.Route, domain.UUID, uint16, time.Time, string, bool) error
+	MarkSent(context.Context, routing.Route, domain.OutboxEvent, time.Time) error
+	MarkFailed(context.Context, routing.Route, domain.OutboxEvent, uint16, time.Time, string, bool) error
 }
 
 // Publisher synchronously acknowledges a Kafka publication.
 type Publisher interface {
 	Publish(context.Context, string, string, domain.OutboxEvent) error
+}
+
+// Observer receives signals only after the matching Outbox settlement has
+// completed successfully.
+type Observer interface {
+	ObserveOutboxPublished(routing.Route, time.Duration)
+	ObserveOutboxRetry(routing.Route, bool)
 }
 
 // Config bounds relay concurrency to the configured cluster/table targets.
@@ -61,6 +68,7 @@ type Config struct {
 	MaxBackoff     time.Duration
 	Clock          Clock
 	Jitter         func(time.Duration) time.Duration
+	Observer       Observer
 }
 
 // Relay polls fixed route targets with one worker per target.
@@ -103,31 +111,20 @@ func (r *Relay) Run(ctx context.Context) error {
 	if err := r.validate(); err != nil {
 		return err
 	}
-	workerCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	var firstErr error
-	var recordErr sync.Once
 	var workers sync.WaitGroup
 	for _, target := range r.config.Targets {
 		workers.Add(1)
 		go func(target routing.Route) {
 			defer workers.Done()
-			if err := r.runTarget(workerCtx, target); err != nil && workerCtx.Err() == nil {
-				recordErr.Do(func() {
-					firstErr = err
-					cancel()
-				})
-			}
+			_ = r.runTarget(ctx, target)
 		}(target)
 	}
 	workers.Wait()
-	if ctx.Err() != nil {
-		return nil
-	}
-	return firstErr
+	return nil
 }
 
 func (r *Relay) runTarget(ctx context.Context, target routing.Route) error {
+	var consecutiveFailures uint16
 	for {
 		if err := ctx.Err(); err != nil {
 			return nil
@@ -136,16 +133,17 @@ func (r *Relay) runTarget(ctx context.Context, target routing.Route) error {
 			if ctx.Err() != nil {
 				return nil
 			}
-			return err
-		}
-		timer := time.NewTimer(r.config.PollInterval)
-		select {
-		case <-ctx.Done():
-			if !timer.Stop() {
-				<-timer.C
+			if consecutiveFailures < math.MaxUint16 {
+				consecutiveFailures++
 			}
+			if !waitFor(ctx, r.retryDelay(consecutiveFailures)) {
+				return nil
+			}
+			continue
+		}
+		consecutiveFailures = 0
+		if !waitFor(ctx, r.config.PollInterval) {
 			return nil
-		case <-timer.C:
 		}
 	}
 }
@@ -164,32 +162,48 @@ func (r *Relay) RunOnce(ctx context.Context, clusterID, outboxTable string) erro
 }
 
 func (r *Relay) runOnce(ctx context.Context, route routing.Route) error {
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	now := r.config.Clock.Now().UTC()
-	events, err := r.store.Claim(ctx, route, now, now.Add(r.config.LeaseDuration), r.config.BatchSize)
-	if err != nil {
-		return err
-	}
-	for _, event := range events {
+	for processed := 0; processed < r.config.BatchSize; processed++ {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		now := r.config.Clock.Now().UTC()
+		events, err := r.store.Claim(ctx, route, now, now.Add(r.config.LeaseDuration), 1)
+		if err != nil {
+			return err
+		}
+		if len(events) == 0 {
+			return nil
+		}
+		if len(events) != 1 {
+			return fmt.Errorf("relay claim returned %d events, want at most 1", len(events))
+		}
+		event := events[0]
 		key := strconv.FormatUint(event.UserID, 10)
+		publishFailed := false
 		for _, topic := range topics {
 			if err := r.publisher.Publish(ctx, topic, key, event); err != nil {
 				if ctx.Err() != nil {
 					return ctx.Err()
 				}
-				return r.markFailed(ctx, route, event)
+				if err := r.markFailed(ctx, route, event); err != nil {
+					return err
+				}
+				publishFailed = true
+				break
 			}
+		}
+		if publishFailed {
+			continue
 		}
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := r.store.MarkSent(ctx, route, event.EventID, r.config.Clock.Now().UTC()); err != nil {
+		publishedAt := r.config.Clock.Now().UTC()
+		if err := r.store.MarkSent(ctx, route, event, publishedAt); err != nil {
 			return err
+		}
+		if r.config.Observer != nil {
+			r.config.Observer.ObserveOutboxPublished(route, publishedAt.Sub(event.CreatedAt))
 		}
 	}
 	return nil
@@ -201,7 +215,25 @@ func (r *Relay) markFailed(ctx context.Context, route routing.Route, event domai
 		retryCount++
 	}
 	now := r.config.Clock.Now().UTC()
-	return r.store.MarkFailed(ctx, route, event.EventID, retryCount, now.Add(r.retryDelay(retryCount)), ErrorCodePublish, retryCount >= r.config.MaxRetries)
+	dead := retryCount >= r.config.MaxRetries
+	if err := r.store.MarkFailed(ctx, route, event, retryCount, now.Add(r.retryDelay(retryCount)), ErrorCodePublish, dead); err != nil {
+		return err
+	}
+	if r.config.Observer != nil {
+		r.config.Observer.ObserveOutboxRetry(route, dead)
+	}
+	return nil
+}
+
+func waitFor(ctx context.Context, delay time.Duration) bool {
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
 }
 
 func (r *Relay) retryDelay(retryCount uint16) time.Duration {

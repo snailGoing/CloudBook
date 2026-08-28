@@ -231,17 +231,34 @@ func TestUploadRollsBackWhenOutboxInsertFails(t *testing.T) {
 
 func TestUploadMapsCommitFailureToCommitUnknown(t *testing.T) {
 	db, mock := newMockDB(t)
+	observer := &recordingStorageObserver{}
 	expectChangedUploadThroughCAS(mock, 8, sqlmock.NewResult(0, 1))
 	mock.ExpectExec(outboxInsertPattern()).WillReturnResult(sqlmock.NewResult(0, 1))
 	mock.ExpectCommit().WillReturnError(errors.New("connection lost during commit"))
 
-	got, err := mysqlstore.NewRepository().Upload(context.Background(), uploadRoute(db), 9, normalizedUploadAdd(8, 7, "Title", "Author", ""))
+	got, err := mysqlstore.NewRepository(mysqlstore.WithObserver(observer)).Upload(context.Background(), uploadRoute(db), 9, normalizedUploadAdd(8, 7, "Title", "Author", ""))
 	if !errors.Is(err, domain.ErrCommitUnknown) {
 		t.Fatalf("Upload() error = %v, want ErrCommitUnknown", err)
 	}
 	if got.CacheVersion != 0 || got.Results != nil {
 		t.Fatalf("Upload() = %#v, want no success outcome", got)
 	}
+	if len(observer.transactions) != 1 || observer.transactions[0] != "upload" || len(observer.commitUnknown) != 1 || observer.commitUnknown[0] != "upload" {
+		t.Fatalf("observer transactions/commit unknown = %v/%v, want one upload each", observer.transactions, observer.commitUnknown)
+	}
+}
+
+type recordingStorageObserver struct {
+	transactions  []string
+	commitUnknown []string
+}
+
+func (observer *recordingStorageObserver) ObserveMySQLTransaction(operation string, _ time.Duration) {
+	observer.transactions = append(observer.transactions, operation)
+}
+
+func (observer *recordingStorageObserver) ObserveCommitUnknown(operation string) {
+	observer.commitUnknown = append(observer.commitUnknown, operation)
 }
 
 func expectChangedUploadThroughCAS(mock sqlmock.Sqlmock, current uint64, result driver.Result) {

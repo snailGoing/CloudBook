@@ -2,6 +2,7 @@ package mysql
 
 import (
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"fmt"
 	"regexp"
@@ -32,6 +33,8 @@ func (r *Repository) Claim(ctx context.Context, route routing.Route, now, leaseU
 	if !leaseUntil.After(now) {
 		return nil, fmt.Errorf("claim Outbox: lease must end after claim time")
 	}
+	started := time.Now()
+	defer r.observeTransaction("outbox_claim", started)
 	now = now.UTC()
 	leaseUntil = leaseUntil.UTC()
 	tx, err := route.Writer.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
@@ -45,12 +48,16 @@ func (r *Repository) Claim(ctx context.Context, route routing.Route, now, leaseU
 		}
 	}()
 
-	rows, err := tx.QueryContext(ctx, `SELECT event_id, slot_id, user_id, cache_ver, trace_id, source_device_id, payload, retry_count, available_at
-		FROM `+quoteIdentifier(route.OutboxTable)+`
-		WHERE (status = ? AND available_at <= ?)
-			OR (status = ? AND available_at <= ?)
-		ORDER BY available_at ASC, event_id ASC
-		LIMIT ? FOR UPDATE SKIP LOCKED`, outboxPending, now, outboxProcessing, now, limit)
+	table := quoteIdentifier(route.OutboxTable)
+	rows, err := tx.QueryContext(ctx, `SELECT candidate.event_id, candidate.slot_id, candidate.user_id, candidate.cache_ver, candidate.trace_id, candidate.source_device_id, candidate.payload, candidate.retry_count, candidate.available_at, candidate.created_at
+		FROM `+table+` AS candidate
+		WHERE ((candidate.status = ? AND candidate.available_at <= ?)
+			OR (candidate.status = ? AND candidate.available_at <= ?))
+			AND NOT EXISTS (SELECT 1 FROM `+table+` AS older
+				WHERE older.slot_id = candidate.slot_id AND older.user_id = candidate.user_id
+					AND older.cache_ver < candidate.cache_ver AND older.status IN (?, ?))
+		ORDER BY candidate.available_at ASC, candidate.cache_ver ASC, candidate.event_id ASC
+		LIMIT ? FOR UPDATE SKIP LOCKED`, outboxPending, now, outboxProcessing, now, outboxPending, outboxProcessing, limit)
 	if err != nil {
 		return nil, fmt.Errorf("select Outbox claims: %w", err)
 	}
@@ -59,14 +66,19 @@ func (r *Repository) Claim(ctx context.Context, route routing.Route, now, leaseU
 		return nil, err
 	}
 	if len(events) > 0 {
-		args := make([]any, 0, len(events)+4)
-		args = append(args, outboxProcessing, leaseUntil)
+		claimToken, err := newClaimToken()
+		if err != nil {
+			return nil, fmt.Errorf("generate Outbox claim token: %w", err)
+		}
+		args := make([]any, 0, len(events)+5)
+		args = append(args, outboxProcessing, leaseUntil, claimToken[:])
 		for index := range events {
+			events[index].ClaimToken = claimToken
 			args = append(args, events[index].EventID[:])
 		}
 		args = append(args, outboxPending, outboxProcessing)
-		result, err := tx.ExecContext(ctx, `UPDATE `+quoteIdentifier(route.OutboxTable)+`
-			SET status = ?, available_at = ?
+		result, err := tx.ExecContext(ctx, `UPDATE `+table+`
+			SET status = ?, available_at = ?, claim_token = ?
 			WHERE event_id IN (`+bindMarkers(len(events))+`) AND status IN (?, ?)`, args...)
 		if err != nil {
 			return nil, fmt.Errorf("lease Outbox claims: %w", err)
@@ -80,6 +92,7 @@ func (r *Repository) Claim(ctx context.Context, route routing.Route, now, leaseU
 		}
 	}
 	if err := tx.Commit(); err != nil {
+		r.observeCommitUnknown("outbox_claim")
 		return nil, fmt.Errorf("commit Outbox claim: %w", err)
 	}
 	committed = true
@@ -87,13 +100,13 @@ func (r *Repository) Claim(ctx context.Context, route routing.Route, now, leaseU
 }
 
 // MarkSent transitions one leased event to SENT after all publications finish.
-func (r *Repository) MarkSent(ctx context.Context, route routing.Route, eventID domain.UUID, publishedAt time.Time) error {
+func (r *Repository) MarkSent(ctx context.Context, route routing.Route, event domain.OutboxEvent, publishedAt time.Time) error {
 	if err := validateOutboxRoute(route); err != nil {
 		return err
 	}
 	result, err := route.Writer.ExecContext(ctx, `UPDATE `+quoteIdentifier(route.OutboxTable)+`
-		SET status = ?, published_at = ?, last_error_code = NULL
-		WHERE event_id = ? AND status = ?`, outboxSent, publishedAt.UTC(), eventID[:], outboxProcessing)
+		SET status = ?, published_at = ?, last_error_code = NULL, claim_token = NULL
+		WHERE event_id = ? AND status = ? AND claim_token = ?`, outboxSent, publishedAt.UTC(), event.EventID[:], outboxProcessing, event.ClaimToken[:])
 	if err != nil {
 		return fmt.Errorf("mark Outbox sent: %w", err)
 	}
@@ -102,7 +115,7 @@ func (r *Repository) MarkSent(ctx context.Context, route routing.Route, eventID 
 
 // MarkFailed releases one leased event for retry, or marks it DEAD, while
 // persisting only a stable error category.
-func (r *Repository) MarkFailed(ctx context.Context, route routing.Route, eventID domain.UUID, retryCount uint16, availableAt time.Time, errorCode string, dead bool) error {
+func (r *Repository) MarkFailed(ctx context.Context, route routing.Route, event domain.OutboxEvent, retryCount uint16, availableAt time.Time, errorCode string, dead bool) error {
 	if err := validateOutboxRoute(route); err != nil {
 		return err
 	}
@@ -114,8 +127,8 @@ func (r *Repository) MarkFailed(ctx context.Context, route routing.Route, eventI
 		status = outboxDead
 	}
 	result, err := route.Writer.ExecContext(ctx, `UPDATE `+quoteIdentifier(route.OutboxTable)+`
-		SET status = ?, retry_count = ?, available_at = ?, last_error_code = ?, published_at = NULL
-		WHERE event_id = ? AND status = ?`, status, retryCount, availableAt.UTC(), errorCode, eventID[:], outboxProcessing)
+		SET status = ?, retry_count = ?, available_at = ?, last_error_code = ?, published_at = NULL, claim_token = NULL
+		WHERE event_id = ? AND status = ? AND claim_token = ?`, status, retryCount, availableAt.UTC(), errorCode, event.EventID[:], outboxProcessing, event.ClaimToken[:])
 	if err != nil {
 		return fmt.Errorf("mark Outbox failed: %w", err)
 	}
@@ -137,10 +150,10 @@ func scanOutboxEvents(rows *sql.Rows) ([]domain.OutboxEvent, error) {
 	for rows.Next() {
 		var event domain.OutboxEvent
 		var eventID, traceID, sourceDeviceID, payload []byte
-		var availableAt time.Time
+		var availableAt, createdAt time.Time
 		if err := rows.Scan(
 			&eventID, &event.SlotID, &event.UserID, &event.CacheVersion, &traceID, &sourceDeviceID,
-			&payload, &event.RetryCount, &availableAt,
+			&payload, &event.RetryCount, &availableAt, &createdAt,
 		); err != nil {
 			_ = rows.Close()
 			return nil, fmt.Errorf("scan Outbox claim: %w", err)
@@ -154,6 +167,7 @@ func scanOutboxEvents(rows *sql.Rows) ([]domain.OutboxEvent, error) {
 		copy(event.SourceDeviceID[:], sourceDeviceID)
 		event.Payload = append([]byte(nil), payload...)
 		event.AvailableAt = availableAt.UTC()
+		event.CreatedAt = createdAt.UTC()
 		events = append(events, event)
 	}
 	if err := rows.Err(); err != nil {
@@ -172,7 +186,17 @@ func requireOneOutboxTransition(result sql.Result, operation string) error {
 		return fmt.Errorf("%s: inspect update: %w", operation, err)
 	}
 	if affected != 1 {
-		return fmt.Errorf("%s: affected %d rows, want 1", operation, affected)
+		return fmt.Errorf("%s: ownership lost (affected %d rows)", operation, affected)
 	}
 	return nil
+}
+
+func newClaimToken() (domain.UUID, error) {
+	var token domain.UUID
+	if _, err := rand.Read(token[:]); err != nil {
+		return domain.UUID{}, err
+	}
+	token[6] = (token[6] & 0x0f) | 0x40
+	token[8] = (token[8] & 0x3f) | 0x80
+	return token, nil
 }

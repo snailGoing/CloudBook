@@ -4,14 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"runtime"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/snailGoing/CloudBook/internal/domain"
+	kafkamessaging "github.com/snailGoing/CloudBook/internal/messaging/kafka"
 	"github.com/snailGoing/CloudBook/internal/relay"
 	"github.com/snailGoing/CloudBook/internal/routing"
+	"github.com/twmb/franz-go/pkg/kgo"
 )
 
 func TestRunOncePublishesBothTopicsInOrderBeforeMarkingSent(t *testing.T) {
@@ -125,6 +126,98 @@ func TestRunOnceDoesNotAttemptAuditAfterStateTopicFailure(t *testing.T) {
 	}
 }
 
+func TestRunOnceClaimsOneEventAtATimeAndSettlesLaterEventAfterFailure(t *testing.T) {
+	clock := fixedClock{now: time.Date(2026, 8, 27, 1, 2, 3, 0, time.UTC)}
+	store := &fakeStore{events: []domain.OutboxEvent{testEvent(7), testEvent(8)}}
+	publisher := &fakePublisher{store: store, failTopic: "bookshelf.state.changed.v1", err: errors.New("unavailable"), failOnce: true}
+	config := testConfig(clock)
+	config.BatchSize = 2
+	r := relay.New(store, publisher, config)
+
+	if err := r.RunOnce(context.Background(), "cluster-00", "outbox_event_00"); err != nil {
+		t.Fatalf("RunOnce() error = %v", err)
+	}
+	if len(store.claims) != 2 || store.claims[0].limit != 1 || store.claims[1].limit != 1 {
+		t.Fatalf("claims = %#v, want two single-event leases", store.claims)
+	}
+	if len(store.failed) != 1 || len(store.sent) != 1 || store.sent[0] != testEvent(8).EventID {
+		t.Fatalf("settlements = failed %#v sent %x, want first failed and second sent", store.failed, store.sent)
+	}
+}
+
+func TestRunOnceObservesPublicationOnlyAfterSentSettlement(t *testing.T) {
+	clock := fixedClock{now: time.Date(2026, 8, 27, 1, 2, 3, 0, time.UTC)}
+	event := testEvent(7)
+	event.CreatedAt = clock.now.Add(-5 * time.Second)
+	store := &fakeStore{events: []domain.OutboxEvent{event}}
+	observer := &recordingRelayObserver{store: store}
+	config := testConfig(clock)
+	config.Observer = observer
+
+	if err := relay.New(store, &fakePublisher{store: store}, config).RunOnce(context.Background(), "cluster-00", "outbox_event_00"); err != nil {
+		t.Fatalf("RunOnce() error = %v", err)
+	}
+	if observer.observedBeforeSettlement {
+		t.Fatal("publication metric was observed before the SENT transition succeeded")
+	}
+	if len(observer.publications) != 1 || observer.publications[0].cluster != "cluster-00" || observer.publications[0].table != "outbox_event_00" || observer.publications[0].latency != 5*time.Second {
+		t.Fatalf("publication observations = %#v, want one 5s observation for configured target", observer.publications)
+	}
+}
+
+func TestRunOnceObservesRetryAndDeadOnlyAfterFailedSettlement(t *testing.T) {
+	tests := []struct {
+		name       string
+		retryCount uint16
+		wantDead   bool
+	}{
+		{name: "retry", retryCount: 0},
+		{name: "dead", retryCount: 2, wantDead: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			clock := fixedClock{now: time.Date(2026, 8, 27, 1, 2, 3, 0, time.UTC)}
+			event := testEvent(7)
+			event.RetryCount = tt.retryCount
+			store := &fakeStore{events: []domain.OutboxEvent{event}}
+			observer := &recordingRelayObserver{store: store}
+			config := testConfig(clock)
+			config.MaxRetries = 3
+			config.Observer = observer
+
+			publisher := &fakePublisher{store: store, failTopic: "bookshelf.state.changed.v1", err: errors.New("unavailable")}
+			if err := relay.New(store, publisher, config).RunOnce(context.Background(), "cluster-00", "outbox_event_00"); err != nil {
+				t.Fatalf("RunOnce() error = %v", err)
+			}
+			if observer.observedBeforeSettlement {
+				t.Fatal("retry metric was observed before the failed transition succeeded")
+			}
+			if len(observer.retries) != 1 || observer.retries[0].dead != tt.wantDead || observer.retries[0].cluster != "cluster-00" || observer.retries[0].table != "outbox_event_00" {
+				t.Fatalf("retry observations = %#v, want one dead=%t observation", observer.retries, tt.wantDead)
+			}
+		})
+	}
+}
+
+func TestPermanentPublisherTimeoutEventuallyMarksEventDead(t *testing.T) {
+	clock := fixedClock{now: time.Date(2026, 8, 27, 1, 2, 3, 0, time.UTC)}
+	store := &fakeStore{events: []domain.OutboxEvent{testEvent(7)}, requeueFailures: true}
+	publisher := kafkamessaging.NewPublisher(neverReturningProducer{}, 10*time.Millisecond)
+	config := testConfig(clock)
+	config.BatchSize = 1
+	config.MaxRetries = 3
+	r := relay.New(store, publisher, config)
+
+	for attempt := 0; attempt < 3; attempt++ {
+		if err := r.RunOnce(context.Background(), "cluster-00", "outbox_event_00"); err != nil {
+			t.Fatalf("RunOnce() attempt %d error = %v", attempt+1, err)
+		}
+	}
+	if len(store.failed) != 3 || !store.failed[2].dead || store.failed[2].retryCount != 3 {
+		t.Fatalf("failed transitions = %#v, want terminal retry 3", store.failed)
+	}
+}
+
 func TestRunOnceCapsExponentialBackoffAndMarksDeadAtRetryLimit(t *testing.T) {
 	// Break caught: unbounded/overflowing backoff or treating terminal attempts
 	// as another pending retry.
@@ -202,22 +295,25 @@ func TestRunStartsExactlyOneWorkerPerConfiguredClusterTableAndStopsOnCancellatio
 	}
 }
 
-func TestRunRetainsWorkerFailureAfterWorkersFinish(t *testing.T) {
-	// Break caught: selecting the completed worker WaitGroup branch after an
-	// already-recorded worker error and reporting a clean shutdown instead.
-	previousProcs := runtime.GOMAXPROCS(2)
-	defer runtime.GOMAXPROCS(previousProcs)
-	workerErr := errors.New("claim failed")
-	for iteration := 0; iteration < 32; iteration++ {
-		config := testConfig(fixedClock{now: time.Now().UTC()})
-		config.Targets = make([]routing.Route, 0, 256)
-		for target := 0; target < 256; target++ {
-			config.Targets = append(config.Targets, routing.Route{ClusterID: fmt.Sprintf("cluster-%03d", target), OutboxTable: "outbox_event_00"})
-		}
-		r := relay.New(failingStore{err: workerErr}, &fakePublisher{store: &fakeStore{}}, config)
-		if err := r.Run(context.Background()); !errors.Is(err, workerErr) {
-			t.Fatalf("Run() iteration %d error = %v, want retained worker error %v", iteration, err, workerErr)
-		}
+func TestRunRetriesTransientTargetFailureUntilCancellation(t *testing.T) {
+	store := &flakyStore{retried: make(chan struct{})}
+	config := testConfig(fixedClock{now: time.Now().UTC()})
+	config.InitialBackoff = 5 * time.Millisecond
+	config.MaxBackoff = 10 * time.Millisecond
+	r := relay.New(store, &fakePublisher{store: &fakeStore{}}, config)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- r.Run(ctx) }()
+	select {
+	case <-store.retried:
+	case err := <-done:
+		t.Fatalf("Run() exited on transient target error: %v", err)
+	case <-time.After(time.Second):
+		t.Fatal("Run() did not retry transient target error")
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Run() cancellation error = %v", err)
 	}
 }
 
@@ -241,42 +337,89 @@ type failedTransition struct {
 type claimTransition struct {
 	now        time.Time
 	leaseUntil time.Time
+	limit      int
+}
+
+type publicationObservation struct {
+	cluster string
+	table   string
+	latency time.Duration
+}
+
+type retryObservation struct {
+	cluster string
+	table   string
+	dead    bool
+}
+
+type recordingRelayObserver struct {
+	store                    *fakeStore
+	publications             []publicationObservation
+	retries                  []retryObservation
+	observedBeforeSettlement bool
+}
+
+func (observer *recordingRelayObserver) ObserveOutboxPublished(route routing.Route, latency time.Duration) {
+	observer.store.mu.Lock()
+	defer observer.store.mu.Unlock()
+	if len(observer.store.sent) == 0 {
+		observer.observedBeforeSettlement = true
+	}
+	observer.publications = append(observer.publications, publicationObservation{cluster: route.ClusterID, table: route.OutboxTable, latency: latency})
+}
+
+func (observer *recordingRelayObserver) ObserveOutboxRetry(route routing.Route, dead bool) {
+	observer.store.mu.Lock()
+	defer observer.store.mu.Unlock()
+	if len(observer.store.failed) == 0 {
+		observer.observedBeforeSettlement = true
+	}
+	observer.retries = append(observer.retries, retryObservation{cluster: route.ClusterID, table: route.OutboxTable, dead: dead})
 }
 
 type fakeStore struct {
-	mu       sync.Mutex
-	events   []domain.OutboxEvent
-	sent     []domain.UUID
-	failed   []failedTransition
-	claims   []claimTransition
-	timeline []string
-	claiming bool
+	mu              sync.Mutex
+	events          []domain.OutboxEvent
+	sent            []domain.UUID
+	failed          []failedTransition
+	claims          []claimTransition
+	timeline        []string
+	claiming        bool
+	requeueFailures bool
 }
 
-func (s *fakeStore) Claim(_ context.Context, _ routing.Route, now, leaseUntil time.Time, _ int) ([]domain.OutboxEvent, error) {
+func (s *fakeStore) Claim(_ context.Context, _ routing.Route, now, leaseUntil time.Time, limit int) ([]domain.OutboxEvent, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.claiming = true
 	s.timeline = append(s.timeline, "claim")
-	s.claims = append(s.claims, claimTransition{now: now, leaseUntil: leaseUntil})
-	events := append([]domain.OutboxEvent(nil), s.events...)
-	s.events = nil
+	s.claims = append(s.claims, claimTransition{now: now, leaseUntil: leaseUntil, limit: limit})
+	count := limit
+	if count > len(s.events) {
+		count = len(s.events)
+	}
+	events := append([]domain.OutboxEvent(nil), s.events[:count]...)
+	s.events = append([]domain.OutboxEvent(nil), s.events[count:]...)
 	s.claiming = false // Simulates the committed lease before the return boundary.
 	return events, nil
 }
 
-func (s *fakeStore) MarkSent(_ context.Context, _ routing.Route, id domain.UUID, _ time.Time) error {
+func (s *fakeStore) MarkSent(_ context.Context, _ routing.Route, event domain.OutboxEvent, _ time.Time) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.timeline = append(s.timeline, "sent")
-	s.sent = append(s.sent, id)
+	s.sent = append(s.sent, event.EventID)
 	return nil
 }
 
-func (s *fakeStore) MarkFailed(_ context.Context, _ routing.Route, _ domain.UUID, retryCount uint16, availableAt time.Time, code string, dead bool) error {
+func (s *fakeStore) MarkFailed(_ context.Context, _ routing.Route, event domain.OutboxEvent, retryCount uint16, availableAt time.Time, code string, dead bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.failed = append(s.failed, failedTransition{retryCount: retryCount, availableAt: availableAt, code: code, dead: dead})
+	if s.requeueFailures && !dead {
+		event.RetryCount = retryCount
+		s.events = append(s.events, event)
+	}
 	return nil
 }
 
@@ -286,6 +429,7 @@ type fakePublisher struct {
 	failTopic   string
 	err         error
 	publishHook func()
+	failOnce    bool
 }
 
 func (p *fakePublisher) Publish(_ context.Context, topic, key string, event domain.OutboxEvent) error {
@@ -301,6 +445,9 @@ func (p *fakePublisher) Publish(_ context.Context, topic, key string, event doma
 		p.publishHook()
 	}
 	if topic == p.failTopic {
+		if p.failOnce {
+			p.failTopic = ""
+		}
 		return p.err
 	}
 	return nil
@@ -319,17 +466,32 @@ type blockingStore struct {
 	started chan string
 }
 
-type failingStore struct{ err error }
-
-func (s failingStore) Claim(context.Context, routing.Route, time.Time, time.Time, int) ([]domain.OutboxEvent, error) {
-	return nil, s.err
+type flakyStore struct {
+	mu      sync.Mutex
+	calls   int
+	retried chan struct{}
 }
 
-func (failingStore) MarkSent(context.Context, routing.Route, domain.UUID, time.Time) error {
+func (s *flakyStore) Claim(ctx context.Context, _ routing.Route, _, _ time.Time, _ int) ([]domain.OutboxEvent, error) {
+	s.mu.Lock()
+	s.calls++
+	calls := s.calls
+	s.mu.Unlock()
+	if calls == 1 {
+		return nil, errors.New("temporary claim failure")
+	}
+	if calls == 2 {
+		close(s.retried)
+	}
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func (*flakyStore) MarkSent(context.Context, routing.Route, domain.OutboxEvent, time.Time) error {
 	return nil
 }
 
-func (failingStore) MarkFailed(context.Context, routing.Route, domain.UUID, uint16, time.Time, string, bool) error {
+func (*flakyStore) MarkFailed(context.Context, routing.Route, domain.OutboxEvent, uint16, time.Time, string, bool) error {
 	return nil
 }
 
@@ -343,12 +505,19 @@ func (s *blockingStore) Claim(ctx context.Context, route routing.Route, _, _ tim
 	return nil, ctx.Err()
 }
 
+type neverReturningProducer struct{}
+
+func (neverReturningProducer) ProduceSync(ctx context.Context, records ...*kgo.Record) kgo.ProduceResults {
+	<-ctx.Done()
+	return kgo.ProduceResults{{Record: records[0], Err: ctx.Err()}}
+}
+
 func testConfig(clock relay.Clock) relay.Config {
 	return relay.Config{
 		Targets:        []routing.Route{{ClusterID: "cluster-00", OutboxTable: "outbox_event_00"}},
 		LeaseDuration:  30 * time.Second,
 		PollInterval:   time.Hour,
-		BatchSize:      10,
+		BatchSize:      1,
 		MaxRetries:     3,
 		InitialBackoff: time.Second,
 		MaxBackoff:     time.Minute,
@@ -357,7 +526,7 @@ func testConfig(clock relay.Clock) relay.Config {
 }
 
 func testEvent(userID uint64) domain.OutboxEvent {
-	return domain.OutboxEvent{EventID: domain.UUID{1, 2, 3}, UserID: userID, Payload: []byte(`{"cache_version":"9"}`)}
+	return domain.OutboxEvent{EventID: domain.UUID{byte(userID), 2, 3}, ClaimToken: domain.UUID{9, byte(userID)}, UserID: userID, Payload: []byte(`{"cache_version":"9"}`)}
 }
 
 func equalStrings(got, want []string) bool {

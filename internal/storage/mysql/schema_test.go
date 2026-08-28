@@ -95,6 +95,7 @@ func TestClockAndOutboxDDLDefineV7StorageContracts(t *testing.T) {
 		"source_device_id BINARY(16) NOT NULL",
 		"payload JSON NOT NULL",
 		"status TINYINT UNSIGNED NOT NULL",
+		"claim_token BINARY(16) NULL",
 		"retry_count SMALLINT UNSIGNED NOT NULL",
 		"available_at DATETIME(3) NOT NULL",
 		"last_error_code VARCHAR(64) NULL",
@@ -193,24 +194,149 @@ func (c *migrationConn) ExecContext(_ context.Context, query string, _ []driver.
 }
 
 func (c *migrationConn) QueryContext(_ context.Context, query string, _ []driver.NamedValue) (driver.Rows, error) {
-	c.recording.addStatement(query)
-	return &migrationRows{version: c.recording.version}, nil
+	switch {
+	case strings.Contains(query, "SELECT COUNT(*) FROM information_schema.columns"):
+		return newMigrationRows([]string{"COUNT(*)"}, []driver.Value{int64(1)}), nil
+	case strings.Contains(query, "FROM information_schema.tables"):
+		return migrationTableRows(), nil
+	case strings.Contains(query, "FROM information_schema.columns"):
+		return migrationColumnRows(), nil
+	case strings.Contains(query, "FROM information_schema.statistics"):
+		return migrationIndexRows(), nil
+	default:
+		return newMigrationRows([]string{"version"}, []driver.Value{int64(c.recording.version)}), nil
+	}
 }
 
 type migrationRows struct {
-	version uint
-	sent    bool
+	columns []string
+	values  [][]driver.Value
+	next    int
 }
 
-func (*migrationRows) Columns() []string { return []string{"version"} }
-func (*migrationRows) Close() error      { return nil }
+func (r *migrationRows) Columns() []string { return r.columns }
+func (*migrationRows) Close() error        { return nil }
 func (r *migrationRows) Next(dest []driver.Value) error {
-	if r.sent {
+	if r.next >= len(r.values) {
 		return io.EOF
 	}
-	r.sent = true
-	dest[0] = r.version
+	copy(dest, r.values[r.next])
+	r.next++
 	return nil
+}
+
+func newMigrationRows(columns []string, values ...[]driver.Value) *migrationRows {
+	return &migrationRows{columns: columns, values: values}
+}
+
+func migrationTableRows() driver.Rows {
+	rows := newMigrationRows([]string{"table_name", "engine", "table_collation"})
+	for _, table := range migrationTableNames() {
+		rows.values = append(rows.values, []driver.Value{table, "InnoDB", "utf8mb4_0900_ai_ci"})
+	}
+	return rows
+}
+
+func migrationColumnRows() driver.Rows {
+	rows := newMigrationRows([]string{"table_name", "column_name", "column_type", "is_nullable", "column_default", "extra"})
+	for _, table := range migrationTableNames() {
+		ddl := migrationDDL(table)
+		for _, line := range ddlBodyLines(ddl) {
+			if strings.HasPrefix(line, "PRIMARY KEY ") || strings.HasPrefix(line, "KEY ") {
+				continue
+			}
+			line = strings.TrimSuffix(line, ",")
+			fields := strings.Fields(line)
+			nullIndex := -1
+			for index := 1; index < len(fields); index++ {
+				if fields[index] == "NULL" || fields[index] == "NOT" {
+					nullIndex = index
+					break
+				}
+			}
+			if nullIndex < 0 {
+				panic("test DDL column has no nullability: " + line)
+			}
+			nullable := "NO"
+			if fields[nullIndex] == "NULL" {
+				nullable = "YES"
+			}
+			var defaultValue driver.Value
+			for index := nullIndex + 1; index+1 < len(fields); index++ {
+				if fields[index] == "DEFAULT" {
+					defaultValue = fields[index+1]
+					break
+				}
+			}
+			rows.values = append(rows.values, []driver.Value{table, fields[0], strings.ToLower(strings.Join(fields[1:nullIndex], " ")), nullable, defaultValue, ""})
+		}
+	}
+	return rows
+}
+
+func migrationIndexRows() driver.Rows {
+	rows := newMigrationRows([]string{"table_name", "index_name", "non_unique", "seq_in_index", "column_name", "collation"})
+	for _, table := range migrationTableNames() {
+		for _, line := range ddlBodyLines(migrationDDL(table)) {
+			line = strings.TrimSuffix(line, ",")
+			name := ""
+			nonUnique := int64(1)
+			switch {
+			case strings.HasPrefix(line, "PRIMARY KEY "):
+				name = "PRIMARY"
+				nonUnique = 0
+			case strings.HasPrefix(line, "KEY "):
+				name = strings.Fields(line)[1]
+			default:
+				continue
+			}
+			open := strings.IndexByte(line, '(')
+			close := strings.LastIndexByte(line, ')')
+			for index, rawColumn := range strings.Split(line[open+1:close], ",") {
+				column := strings.TrimSpace(rawColumn)
+				collation := "A"
+				if strings.HasSuffix(column, " DESC") {
+					column = strings.TrimSuffix(column, " DESC")
+					collation = "D"
+				}
+				rows.values = append(rows.values, []driver.Value{table, name, nonUnique, int64(index + 1), column, collation})
+			}
+		}
+	}
+	return rows
+}
+
+func migrationTableNames() []string {
+	return append([]string{"schema_version"}, mysql.ExpectedTables()...)
+}
+
+func migrationDDL(table string) string {
+	switch {
+	case table == "schema_version":
+		return "CREATE TABLE `schema_version` (\n  version BIGINT UNSIGNED NOT NULL,\n  applied_at DATETIME(3) NOT NULL,\n  PRIMARY KEY (version)\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4"
+	case strings.HasPrefix(table, "user_book_state_"):
+		return mysql.StateTableDDL(table)
+	case table == "user_sync_clock":
+		return mysql.SyncClockDDL()
+	case strings.HasPrefix(table, "outbox_event_"):
+		return mysql.OutboxTableDDL(table)
+	default:
+		panic("unexpected migration table " + table)
+	}
+}
+
+func ddlBodyLines(ddl string) []string {
+	start := strings.Index(ddl, "(\n")
+	end := strings.LastIndex(ddl, "\n)")
+	if start < 0 || end < start {
+		panic("unexpected test DDL: " + ddl)
+	}
+	raw := strings.Split(ddl[start+2:end], "\n")
+	lines := make([]string, len(raw))
+	for index := range raw {
+		lines[index] = strings.TrimSpace(raw[index])
+	}
+	return lines
 }
 
 type migrationRecording struct {

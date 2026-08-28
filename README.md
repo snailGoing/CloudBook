@@ -28,6 +28,7 @@ docker compose -f deploy/compose.yaml build
 docker compose -f deploy/compose.yaml up -d
 docker compose -f deploy/compose.yaml ps
 curl --fail http://127.0.0.1:8080/health/ready
+curl --fail http://127.0.0.1:8081/health/ready
 ```
 
 The Compose `migrate` service runs before API and Relay startup. Migration is
@@ -118,17 +119,66 @@ Run the intended public pull-path benchmark:
 go test -tags=integration ./tests/integration -run '^$' -bench BenchmarkPublicPullSinglePage -benchtime=2s
 ```
 
-Run the k6 workload with a local k6 installation:
+Run the k6 workload with a local k6 installation. Load users default to the
+high, JavaScript-safe range beginning at `9000000000000`, avoiding state left
+by examples or smoke tests. Override `USER_ID_BASE` with another positive safe
+integer when a clean namespace is needed:
 
 ```bash
-BASE_URL=http://127.0.0.1:8080 VUS=10 DURATION=30s k6 run scripts/load.js
+BASE_URL=http://127.0.0.1:8080 \
+RELAY_METRICS_URL=http://127.0.0.1:8081/metrics \
+USER_ID_BASE=9000000000000 \
+PULL_VUS=4 UPLOAD_VUS=4 CONFLICT_VUS=8 CONFLICT_USERS=1 \
+DURATION=2m METRICS_EVERY=5 \
+k6 run --summary-export=load-summary.json scripts/load.js
 ```
 
-The benchmark and k6 output report local API latency and throughput. MySQL
-statement metrics, upload lock-conflict metrics, and Outbox backlog must also be
-observed during capacity testing. Local Docker results validate the workflow
-and functional behavior only; they do not prove the PolarDB target of 35,000
-SQL QPS per cluster.
+The three scenarios exercise single-page pulls, per-user ADD/progress/remove
+uploads, and multi-device uploads against shared users. Expected
+`CACHE_VER_STALE` and `SYNC_BUSY` responses in the conflict scenario are
+reported separately and do not count as failed HTTP requests. The k6 summary
+includes `bookshelf_load_operations_total`, applied/stale/busy upload totals,
+unexpected-response rate, and current PENDING/PROCESSING/DEAD Outbox rows plus
+the oldest backlog age. Each user reuses one book, so a long run does not turn
+into an accidental pagination test.
+
+Measure SQL amplification from real MySQL statement counters. Immediately
+before the k6 run, reset the digest counters on both local clusters:
+
+```bash
+docker compose -f deploy/compose.yaml exec -T mysql-00 sh -lc \
+  'mysql -uroot -p"$MYSQL_ROOT_PASSWORD" -e "TRUNCATE TABLE performance_schema.events_statements_summary_by_digest"'
+docker compose -f deploy/compose.yaml exec -T mysql-01 sh -lc \
+  'mysql -uroot -p"$MYSQL_ROOT_PASSWORD" -e "TRUNCATE TABLE performance_schema.events_statements_summary_by_digest"'
+```
+
+After the run, collect the executed statement count from each cluster:
+
+```bash
+docker compose -f deploy/compose.yaml exec -T mysql-00 sh -lc \
+  'mysql -N -uroot -p"$MYSQL_ROOT_PASSWORD" -e "SELECT COALESCE(SUM(COUNT_STAR),0) FROM performance_schema.events_statements_summary_by_digest WHERE SCHEMA_NAME=\"bookshelf\""'
+docker compose -f deploy/compose.yaml exec -T mysql-01 sh -lc \
+  'mysql -N -uroot -p"$MYSQL_ROOT_PASSWORD" -e "SELECT COALESCE(SUM(COUNT_STAR),0) FROM performance_schema.events_statements_summary_by_digest WHERE SCHEMA_NAME=\"bookshelf\""'
+```
+
+SQL amplification is the sum of those two counts divided by the k6
+`bookshelf_load_operations_total` count. The total intentionally includes
+Relay and readiness/metrics traffic that reached MySQL during the measured
+window; keep probe frequency and `METRICS_EVERY` fixed when comparing runs.
+
+Inspect application conflict and durable backlog metrics directly when
+investigating a run:
+
+```bash
+curl --silent http://127.0.0.1:8080/metrics | \
+  awk '/^bookshelf_upload_(lock|version)_conflicts_total/'
+curl --silent http://127.0.0.1:8081/metrics | \
+  awk '/^bookshelf_outbox_(events|oldest_age_seconds|retries_total|dead_total)/'
+```
+
+The benchmark and k6 output report local API latency and throughput. Local
+Docker results validate the workflow and functional behavior only; they do not
+prove the PolarDB target of 35,000 SQL QPS per cluster.
 
 ## Operational Boundaries
 

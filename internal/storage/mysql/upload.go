@@ -28,6 +28,8 @@ func (r *Repository) Upload(ctx context.Context, route routing.Route, userID uin
 	if err := validateUploadRoute(route); err != nil {
 		return domain.UploadOutcome{}, err
 	}
+	started := time.Now()
+	defer r.observeTransaction("upload", started)
 	tx, err := route.Writer.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
 	if err != nil {
 		return domain.UploadOutcome{}, fmt.Errorf("begin upload transaction: %w", err)
@@ -55,10 +57,11 @@ func (r *Repository) Upload(ctx context.Context, route routing.Route, userID uin
 	merged := domain.MergeBatch(current, upload)
 	if len(merged.Changed) == 0 {
 		if err := tx.Commit(); err != nil {
+			r.observeCommitUnknown("upload")
 			return domain.UploadOutcome{}, fmt.Errorf("%w: %v", domain.ErrCommitUnknown, err)
 		}
 		committed = true
-		return domain.UploadOutcome{CacheVersion: currentVersion, Results: merged.Results}, nil
+		return domain.UploadOutcome{CacheVersion: currentVersion, ChangedStates: 0, Results: merged.Results}, nil
 	}
 	if currentVersion == math.MaxUint64 {
 		return domain.UploadOutcome{}, fmt.Errorf("upload cache version overflow")
@@ -97,10 +100,11 @@ func (r *Repository) Upload(ctx context.Context, route routing.Route, userID uin
 		return domain.UploadOutcome{}, err
 	}
 	if err := tx.Commit(); err != nil {
+		r.observeCommitUnknown("upload")
 		return domain.UploadOutcome{}, fmt.Errorf("%w: %v", domain.ErrCommitUnknown, err)
 	}
 	committed = true
-	return domain.UploadOutcome{CacheVersion: nextVersion, Results: merged.Results}, nil
+	return domain.UploadOutcome{CacheVersion: nextVersion, ChangedStates: len(merged.Changed), Results: merged.Results}, nil
 }
 
 func validateUploadRoute(route routing.Route) error {

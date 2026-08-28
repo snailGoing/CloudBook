@@ -84,6 +84,7 @@ func OutboxTableDDL(table string) string {
   source_device_id BINARY(16) NOT NULL,
   payload JSON NOT NULL,
   status TINYINT UNSIGNED NOT NULL,
+  claim_token BINARY(16) NULL,
   retry_count SMALLINT UNSIGNED NOT NULL,
   available_at DATETIME(3) NOT NULL,
   last_error_code VARCHAR(64) NULL,
@@ -127,6 +128,15 @@ func MigrateCluster(ctx context.Context, db *sql.DB) error {
 		if _, err := db.ExecContext(ctx, ddl); err != nil {
 			return fmt.Errorf("create %s: %w", table, err)
 		}
+	}
+	for tableID := 0; tableID < 4; tableID++ {
+		table := fmt.Sprintf("outbox_event_%02d", tableID)
+		if err := ensureOutboxClaimToken(ctx, db, table); err != nil {
+			return err
+		}
+	}
+	if err := ValidateSchema(ctx, db); err != nil {
+		return err
 	}
 	if _, err := db.ExecContext(ctx,
 		`INSERT IGNORE INTO `+quoteIdentifier("schema_version")+` (version, applied_at) VALUES (?, UTC_TIMESTAMP(3))`,

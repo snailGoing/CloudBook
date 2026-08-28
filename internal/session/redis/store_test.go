@@ -38,6 +38,10 @@ func TestCreateReturnsFirstPageAndStoresFixedSession(t *testing.T) {
 	if got := mini.TTL(key); got <= 0 || got > redisstore.SessionTTL {
 		t.Fatalf("session TTL = %v, want within (0, %v]", got, redisstore.SessionTTL)
 	}
+	wantBytes := len(mini.HGet(key, "page:1")) + len(mini.HGet(key, "page:2"))
+	if first.SessionBytes != wantBytes || first.SessionBytes <= 0 {
+		t.Fatalf("first page SessionBytes = %d, want encoded page total %d", first.SessionBytes, wantBytes)
+	}
 }
 
 func TestNextRejectsSkippedPageAndReplaysPreviousPage(t *testing.T) {
@@ -106,6 +110,15 @@ func TestNextReportsSessionWithMissingMetadataAsCorrupted(t *testing.T) {
 	mini.HDel(onlySessionKey(t, mini), "mode")
 	if _, err := store.Next(ctx, identity, first.SyncID, 2); err != domain.ErrSyncSessionCorrupted {
 		t.Fatalf("Next(missing mode) error = %v, want %v", err, domain.ErrSyncSessionCorrupted)
+	}
+}
+
+func TestNextReportsExistingSessionMissingUserIDAsCorrupted(t *testing.T) {
+	store, mini := newMiniRedisStore(t)
+	first := mustCreate(t, store, projection(3, 13), 1)
+	mini.HDel(onlySessionKey(t, mini), "user_id")
+	if _, err := store.Next(ctx, identity, first.SyncID, 2); err != domain.ErrSyncSessionCorrupted {
+		t.Fatalf("Next(missing user_id) error = %v, want %v", err, domain.ErrSyncSessionCorrupted)
 	}
 }
 

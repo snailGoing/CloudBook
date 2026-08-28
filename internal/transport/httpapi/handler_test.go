@@ -135,7 +135,7 @@ func TestUpdateReturnsItemResultsAndErrorStatusMatrix(t *testing.T) {
 		})
 	}
 
-	service := &fakeService{upload: domain.UploadOutcome{CacheVersion: 9, Results: []domain.ItemResult{
+	service := &fakeService{upload: domain.UploadOutcome{CacheVersion: 9, ChangedStates: 1, Results: []domain.ItemResult{
 		{OriginalIndex: 0, OpID: "00112233-4455-4677-8899-aabbccddeeff", Status: domain.InvalidTimestamp},
 		{OriginalIndex: 1, OpID: "10112233-4455-4677-8899-aabbccddeeff", Status: domain.InvalidPosition},
 	}}}
@@ -244,16 +244,45 @@ func TestUnknownRoutesAndMethodsReturnJSONMetadataAndStableMetrics(t *testing.T)
 	}
 }
 
+func TestRequestLogIsStructuredAndRedactsHeadersAndBody(t *testing.T) {
+	const secretTitle = "private bookshelf title"
+	const secretToken = "Bearer private-token"
+	var logs bytes.Buffer
+	logger := observability.NewJSONLogger(&logs, "bookshelf-api")
+	service := &fakeService{upload: domain.UploadOutcome{CacheVersion: 1}}
+	handler := httpapi.NewHandler(service, httpapi.NewTrustedHeaderIdentityProvider(), observability.NewMetrics(), httpapi.WithLogger(logger))
+	body := `{"device_id":"` + testDeviceID + `","client_now_ms":6000,"items":[{"op_id":"00112233-4455-4677-8899-aabbccddeeff","book_id":"7","type":"ADD","changed_at_ms":5000,"book_name":"` + secretTitle + `","author":"private author"}]}`
+	request := authenticatedRequest(http.MethodPost, "/api/v1/shelf/update?cache_ver=0", strings.NewReader(body))
+	request.Header.Set("Authorization", secretToken)
+	response := serve(handler, request)
+	if response.Code != http.StatusOK {
+		t.Fatalf("POST update status = %d body=%s, want 200", response.Code, response.Body.String())
+	}
+
+	var entry map[string]any
+	if err := json.Unmarshal(logs.Bytes(), &entry); err != nil {
+		t.Fatalf("decode request log %q: %v", logs.String(), err)
+	}
+	if entry["process"] != "bookshelf-api" || entry["msg"] != "bookshelf request complete" || entry["route"] != "shelf_update" || entry["status"] != float64(http.StatusOK) || entry["code"] != "OK" || entry["request_id"] == "" {
+		t.Fatalf("request log = %#v, want structured allowlisted fields", entry)
+	}
+	for _, forbidden := range []string{secretTitle, secretToken, testDeviceID, "private author", body} {
+		if strings.Contains(logs.String(), forbidden) {
+			t.Fatalf("request log leaked %q: %s", forbidden, logs.String())
+		}
+	}
+}
+
 func TestUpdateEnforcesBatchBoundsAndExportsUploadMetrics(t *testing.T) {
 	t.Parallel()
 	metrics := observability.NewMetrics()
-	service := &fakeService{upload: domain.UploadOutcome{CacheVersion: 9, Results: []domain.ItemResult{
+	service := &fakeService{upload: domain.UploadOutcome{CacheVersion: 9, ChangedStates: 1, Results: []domain.ItemResult{
 		{OpID: "00112233-4455-4677-8899-aabbccddeeff", Status: domain.AppliedClientWins},
 		{OpID: "10112233-4455-4677-8899-aabbccddeeff", Status: domain.AppliedClientWins},
 	}}}
 	handler := httpapi.NewHandler(service, httpapi.NewTrustedHeaderIdentityProvider(), metrics)
 	assertError(t, serve(handler, authenticatedRequest(http.MethodPost, "/api/v1/shelf/update?cache_ver=8", strings.NewReader(uploadJSON(0)))), http.StatusBadRequest, "INVALID_REQUEST")
-	assertError(t, serve(handler, authenticatedRequest(http.MethodPost, "/api/v1/shelf/update?cache_ver=8", strings.NewReader(uploadJSON(201)))), http.StatusRequestEntityTooLarge, "BATCH_TOO_LARGE")
+	assertError(t, serve(handler, authenticatedRequest(http.MethodPost, "/api/v1/shelf/update?cache_ver=8", strings.NewReader(uploadJSON(201)))), http.StatusRequestEntityTooLarge, "BATCH_LIMIT_EXCEEDED")
 	response := serve(handler, authenticatedRequest(http.MethodPost, "/api/v1/shelf/update?cache_ver=8", strings.NewReader(uploadJSON(200))))
 	if response.Code != http.StatusOK {
 		t.Fatalf("POST update with 200 items status = %d body = %s, want 200", response.Code, response.Body.String())
@@ -265,7 +294,7 @@ func TestUpdateEnforcesBatchBoundsAndExportsUploadMetrics(t *testing.T) {
 	metricsResponse := serve(handler, httptest.NewRequest(http.MethodGet, "/metrics", nil))
 	for _, expected := range []string{
 		"bookshelf_upload_batch_items_sum 200",
-		"bookshelf_upload_changes_total 2",
+		"bookshelf_upload_changes_total 1",
 		"bookshelf_upload_version_conflicts_total 1",
 		"bookshelf_upload_lock_conflicts_total 1",
 	} {

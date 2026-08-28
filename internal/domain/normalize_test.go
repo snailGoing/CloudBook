@@ -2,6 +2,7 @@ package domain_test
 
 import (
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -24,6 +25,80 @@ func TestNormalizeCorrectsClockWithoutRejectingOldOfflineOperation(t *testing.T)
 	}
 	if got.Items[0].EffectiveChangedAtMS != 11_500 {
 		t.Fatalf("EffectiveChangedAtMS = %d, want 11500", got.Items[0].EffectiveChangedAtMS)
+	}
+}
+
+func TestNormalizeEnforcesV7TextColumnCharacterLimitsWithoutBlockingSibling(t *testing.T) {
+	valid := validUpdateRequest().Items[0]
+	valid.Type = domain.Add
+	valid.BookName = strings.Repeat("界", 255)
+	valid.Author = strings.Repeat("a", 255)
+	valid.CoverURI = strings.Repeat("c", 512)
+	valid.ChapterID = 0
+	valid.ContentVersion = 0
+	valid.AnchorID = ""
+	valid.PercentBP = 0
+
+	for _, test := range []struct {
+		name   string
+		mutate func(*domain.UploadItem)
+	}{
+		{name: "book name", mutate: func(item *domain.UploadItem) { item.BookName += "x" }},
+		{name: "author", mutate: func(item *domain.UploadItem) { item.Author += "x" }},
+		{name: "cover URI", mutate: func(item *domain.UploadItem) { item.CoverURI += "x" }},
+		{name: "anchor ID", mutate: func(item *domain.UploadItem) {
+			item.Type = domain.UpdateProgress
+			item.BookName = ""
+			item.Author = ""
+			item.CoverURI = ""
+			item.ChapterID = 1
+			item.ContentVersion = 1
+			item.AnchorID = strings.Repeat("a", 65)
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			invalid := valid
+			invalid.OpID = "00000000-0000-4000-8000-000000000099"
+			invalid.BookID = 99
+			test.mutate(&invalid)
+			req := validUpdateRequest()
+			req.Items = []domain.UploadItem{invalid, valid}
+			got, err := domain.NormalizeUpload(req, time.UnixMilli(120_000))
+			if err != nil {
+				t.Fatalf("NormalizeUpload() error = %v", err)
+			}
+			if len(got.Items) != 1 || got.Items[0].BookID != valid.BookID || len(got.Results) != 1 || got.Results[0].Status != domain.InvalidPosition {
+				t.Fatalf("NormalizeUpload() = items %#v results %#v, want valid sibling and INVALID_POSITION", got.Items, got.Results)
+			}
+		})
+	}
+}
+
+func TestEffectiveTimeRequiresPositiveMySQLDatetime3Range(t *testing.T) {
+	maxMySQLMillis := time.Date(9999, 12, 31, 23, 59, 59, 999_000_000, time.UTC).UnixMilli()
+	for _, test := range []struct {
+		name                      string
+		changed, client, received int64
+		want                      int64
+		wantErr                   bool
+	}{
+		{name: "maximum representable", changed: 1, client: 1, received: maxMySQLMillis, want: maxMySQLMillis},
+		{name: "nonpositive corrected", changed: 1, client: 100, received: 1, wantErr: true},
+		{name: "above datetime maximum", changed: 2, client: 1, received: maxMySQLMillis, wantErr: true},
+		{name: "arithmetic overflow", changed: 2, client: 1, received: int64(^uint64(0) >> 1), wantErr: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			got, err := domain.EffectiveTime(test.changed, test.client, test.received)
+			if test.wantErr {
+				if !errors.Is(err, domain.ErrInvalidTimestamp) {
+					t.Fatalf("EffectiveTime() = %d, %v, want ErrInvalidTimestamp", got, err)
+				}
+				return
+			}
+			if err != nil || got != test.want {
+				t.Fatalf("EffectiveTime() = %d, %v, want %d, nil", got, err, test.want)
+			}
+		})
 	}
 }
 

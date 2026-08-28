@@ -141,8 +141,9 @@ type MergeOutcome struct {
 
 // UploadOutcome is returned only after the upload transaction commits.
 type UploadOutcome struct {
-	CacheVersion uint64
-	Results      []ItemResult
+	CacheVersion  uint64
+	ChangedStates int
+	Results       []ItemResult
 }
 
 // UUID is the binary UUID representation shared by MySQL and event publishers.
@@ -160,6 +161,8 @@ type OutboxEvent struct {
 	Payload        []byte
 	RetryCount     uint16
 	AvailableAt    time.Time
+	CreatedAt      time.Time
+	ClaimToken     UUID
 }
 
 // SyncMode describes whether a pull is a full state projection or an
@@ -201,4 +204,5 @@ type PullPage struct {
 	Items        []BookState
 	NextPage     *int
 	CacheVersion *uint64
+	SessionBytes int
 }

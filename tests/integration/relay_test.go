@@ -12,10 +12,148 @@ import (
 	"testing"
 	"time"
 
+	"github.com/snailGoing/CloudBook/internal/domain"
+	"github.com/snailGoing/CloudBook/internal/routing"
+	mysqlstore "github.com/snailGoing/CloudBook/internal/storage/mysql"
 	"github.com/twmb/franz-go/pkg/kgo"
 )
 
 var relayTopics = []string{"bookshelf.state.changed.v1", "bookshelf.audit.v1"}
+
+func TestRealMySQLOutboxLeaseCompetitionPreservesNewestOwnership(t *testing.T) {
+	userID := uniqueUserID()
+	cleanupUser(t, userID)
+	route := testRoute(t, userID)
+	repository := mysqlstore.NewRepository()
+	availableAt := time.Now().UTC().Add(24 * time.Hour).Truncate(time.Millisecond)
+	eventID := insertPendingRelayEvent(t, route, userID, 1, availableAt)
+	claimNow := availableAt.Add(24 * time.Hour)
+	leaseUntil := claimNow.Add(time.Minute)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	type claimResult struct {
+		events []domain.OutboxEvent
+		err    error
+	}
+	start := make(chan struct{})
+	results := make(chan claimResult, 2)
+	for range 2 {
+		go func() {
+			<-start
+			events, err := repository.Claim(ctx, route, claimNow, leaseUntil, 1)
+			results <- claimResult{events: events, err: err}
+		}()
+	}
+	close(start)
+
+	claimed := make([]domain.OutboxEvent, 0, 1)
+	for range 2 {
+		result := <-results
+		if result.err != nil {
+			t.Fatalf("concurrent Claim() error = %v", result.err)
+		}
+		if len(result.events) > 1 {
+			t.Fatalf("concurrent Claim() returned %d events, want at most 1", len(result.events))
+		}
+		claimed = append(claimed, result.events...)
+	}
+	if len(claimed) != 1 {
+		t.Fatalf("events claimed by two workers = %d, want exactly 1", len(claimed))
+	}
+	if claimed[0].EventID != eventID {
+		t.Fatalf("claimed event ID = %x, want %x", claimed[0].EventID, eventID)
+	}
+	if claimed[0].ClaimToken == (domain.UUID{}) {
+		t.Fatal("first Claim() returned a zero ownership token")
+	}
+
+	reclaimNow := leaseUntil.Add(time.Millisecond)
+	reclaimed, err := repository.Claim(ctx, route, reclaimNow, reclaimNow.Add(time.Minute), 1)
+	if err != nil {
+		t.Fatalf("Claim(after lease expiry) error = %v", err)
+	}
+	if len(reclaimed) != 1 || reclaimed[0].EventID != eventID {
+		t.Fatalf("Claim(after lease expiry) = %#v, want event %x", reclaimed, eventID)
+	}
+	if reclaimed[0].ClaimToken == (domain.UUID{}) || reclaimed[0].ClaimToken == claimed[0].ClaimToken {
+		t.Fatalf("reclaimed token = %x, want a new nonzero token", reclaimed[0].ClaimToken)
+	}
+	if err := repository.MarkSent(ctx, route, claimed[0], reclaimNow); err == nil || !strings.Contains(err.Error(), "ownership lost") {
+		t.Fatalf("MarkSent(old owner) error = %v, want ownership loss", err)
+	}
+	if err := repository.MarkSent(ctx, route, reclaimed[0], reclaimNow); err != nil {
+		t.Fatalf("MarkSent(new owner) error = %v", err)
+	}
+}
+
+func TestRealMySQLOutboxClaimsOldestPendingVersionFirst(t *testing.T) {
+	userID := uniqueUserID()
+	cleanupUser(t, userID)
+	route := testRoute(t, userID)
+	repository := mysqlstore.NewRepository()
+	availableAt := time.Now().UTC().Add(24 * time.Hour).Truncate(time.Millisecond)
+	insertPendingRelayEvent(t, route, userID, 1, availableAt)
+	insertPendingRelayEvent(t, route, userID, 2, availableAt)
+	claimNow := availableAt.Add(24 * time.Hour)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	first, err := repository.Claim(ctx, route, claimNow, claimNow.Add(time.Minute), 32)
+	if err != nil {
+		t.Fatalf("first Claim() error = %v", err)
+	}
+	if len(first) != 1 || first[0].CacheVersion != 1 {
+		t.Fatalf("first Claim() versions = %v, want only version 1", outboxVersions(first))
+	}
+	if err := repository.MarkSent(ctx, route, first[0], claimNow); err != nil {
+		t.Fatalf("MarkSent(version 1) error = %v", err)
+	}
+
+	second, err := repository.Claim(ctx, route, claimNow, claimNow.Add(time.Minute), 32)
+	if err != nil {
+		t.Fatalf("second Claim() error = %v", err)
+	}
+	if len(second) != 1 || second[0].CacheVersion != 2 {
+		t.Fatalf("second Claim() versions = %v, want only version 2", outboxVersions(second))
+	}
+	if err := repository.MarkSent(ctx, route, second[0], claimNow); err != nil {
+		t.Fatalf("MarkSent(version 2) error = %v", err)
+	}
+}
+
+func insertPendingRelayEvent(t *testing.T, route routing.Route, userID, cacheVersion uint64, availableAt time.Time) domain.UUID {
+	t.Helper()
+	var eventID domain.UUID
+	copy(eventID[:], uuidBytes(t, uniqueUUID()))
+	deviceID := uuidBytes(t, testDeviceID)
+	payload := `{"cache_version":"` + strconv.FormatUint(cacheVersion, 10) + `","changes":[]}`
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_, err := route.Writer.ExecContext(ctx, `INSERT INTO `+route.OutboxTable+`
+		(event_id,slot_id,user_id,cache_ver,trace_id,source_device_id,payload,status,retry_count,available_at,created_at)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+		eventID[:], route.SlotID, userID, cacheVersion, eventID[:], deviceID, payload, 0, 0, availableAt, availableAt.Add(-time.Minute))
+	if err != nil {
+		t.Fatalf("insert PENDING Outbox version %d: %v", cacheVersion, err)
+	}
+	t.Cleanup(func() {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cleanupCancel()
+		if _, err := route.Writer.ExecContext(cleanupCtx, `DELETE FROM `+route.OutboxTable+` WHERE event_id=?`, eventID[:]); err != nil {
+			t.Errorf("cleanup Outbox event %x: %v", eventID, err)
+		}
+	})
+	return eventID
+}
+
+func outboxVersions(events []domain.OutboxEvent) []uint64 {
+	versions := make([]uint64, len(events))
+	for index := range events {
+		versions[index] = events[index].CacheVersion
+	}
+	return versions
+}
 
 func TestRelayPublishesCommittedRedactedEventToBothKafkaTopics(t *testing.T) {
 	client := newAPIClient(t)

@@ -7,10 +7,12 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"testing"
 	"time"
 
+	mysqldriver "github.com/go-sql-driver/mysql"
 	"github.com/snailGoing/CloudBook/internal/domain"
 	"github.com/snailGoing/CloudBook/internal/routing"
 	mysqlstore "github.com/snailGoing/CloudBook/internal/storage/mysql"
@@ -49,6 +51,98 @@ func TestBothMySQLClustersHaveIdempotentV7Schema(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestMigrateRepairsLegacyClaimTokenAndRejectsOtherSchemaDrift(t *testing.T) {
+	t.Run("repairs legacy Outbox tables idempotently", func(t *testing.T) {
+		db := openTemporarySchemaDB(t, 0)
+		legacyDDL := strings.Replace(mysqlstore.OutboxTableDDL("outbox_event_00"), "  claim_token BINARY(16) NULL,\n", "", 1)
+		if legacyDDL == mysqlstore.OutboxTableDDL("outbox_event_00") {
+			t.Fatal("legacy Outbox fixture did not remove claim_token")
+		}
+		if _, err := db.Exec(legacyDDL); err != nil {
+			t.Fatalf("create legacy Outbox table: %v", err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if err := mysqlstore.MigrateCluster(ctx, db); err != nil {
+			t.Fatalf("MigrateCluster(legacy Outbox) error = %v", err)
+		}
+		if err := mysqlstore.MigrateCluster(ctx, db); err != nil {
+			t.Fatalf("MigrateCluster(repeated upgrade) error = %v", err)
+		}
+		var columns int
+		if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM information_schema.columns
+			WHERE table_schema=DATABASE() AND table_name='outbox_event_00' AND column_name='claim_token'
+				AND column_type='binary(16)' AND is_nullable='YES'`).Scan(&columns); err != nil {
+			t.Fatalf("inspect upgraded claim_token: %v", err)
+		}
+		if columns != 1 {
+			t.Fatalf("matching claim_token columns = %d, want 1", columns)
+		}
+	})
+
+	t.Run("rejects incompatible existing columns before recording v7", func(t *testing.T) {
+		db := openTemporarySchemaDB(t, 0)
+		driftedDDL := strings.Replace(mysqlstore.SyncClockDDL(), "current_cache_ver BIGINT UNSIGNED", "current_cache_ver BIGINT", 1)
+		if driftedDDL == mysqlstore.SyncClockDDL() {
+			t.Fatal("drifted clock fixture did not change current_cache_ver")
+		}
+		if _, err := db.Exec(driftedDDL); err != nil {
+			t.Fatalf("create drifted clock table: %v", err)
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		err := mysqlstore.MigrateCluster(ctx, db)
+		if err == nil || !strings.Contains(err.Error(), "schema drift") {
+			t.Fatalf("MigrateCluster(drifted clock) error = %v, want schema drift", err)
+		}
+		version, versionErr := mysqlstore.SchemaVersion(ctx, db)
+		if versionErr != nil {
+			t.Fatalf("SchemaVersion() error = %v", versionErr)
+		}
+		if version != 0 {
+			t.Fatalf("SchemaVersion() = %d after rejected drift, want 0", version)
+		}
+	})
+}
+
+func openTemporarySchemaDB(t *testing.T, cluster int) *sql.DB {
+	t.Helper()
+	port := 33060 + cluster
+	adminDSN := envOr(fmt.Sprintf("MYSQL_CLUSTER_%d_ADMIN_TEST_DSN", cluster), fmt.Sprintf("root:bookshelf-local-root@tcp(127.0.0.1:%d)/?parseTime=true&loc=UTC", port))
+	adminConfig, err := mysqldriver.ParseDSN(adminDSN)
+	if err != nil {
+		t.Fatalf("parse MySQL cluster %d admin DSN: %v", cluster, err)
+	}
+	adminConfig.DBName = ""
+	admin, err := sql.Open("mysql", adminConfig.FormatDSN())
+	if err != nil {
+		t.Fatalf("open MySQL cluster %d admin connection: %v", cluster, err)
+	}
+	t.Cleanup(func() { _ = admin.Close() })
+
+	database := fmt.Sprintf("bookshelf_schema_test_%d_%x", os.Getpid(), uniqueSequence.Add(1))
+	if _, err := admin.Exec("CREATE DATABASE `" + database + "` CHARACTER SET utf8mb4"); err != nil {
+		t.Fatalf("create temporary schema database: %v", err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if _, err := admin.ExecContext(ctx, "DROP DATABASE `"+database+"`"); err != nil {
+			t.Errorf("drop temporary schema database %s: %v", database, err)
+		}
+	})
+
+	adminConfig.DBName = database
+	db, err := sql.Open("mysql", adminConfig.FormatDSN())
+	if err != nil {
+		t.Fatalf("open temporary schema database: %v", err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	return db
 }
 
 func TestRealMySQLUploadNOWAITCASChunkingNoChangeAndAtomicRollback(t *testing.T) {

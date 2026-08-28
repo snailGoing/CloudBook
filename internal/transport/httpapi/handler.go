@@ -26,15 +26,32 @@ type syncService interface {
 	Upload(context.Context, domain.Identity, domain.UploadRequest) (domain.UploadOutcome, error)
 }
 
+// HandlerOption configures request-boundary dependencies.
+type HandlerOption func(*handler)
+
+// WithLogger supplies the structured request logger.
+func WithLogger(logger *slog.Logger) HandlerOption {
+	return func(handler *handler) {
+		if logger != nil {
+			handler.logger = logger
+		}
+	}
+}
+
 // NewHandler returns the standard-library HTTP API router.
-func NewHandler(service syncService, identityProvider IdentityProvider, metrics *observability.Metrics) http.Handler {
+func NewHandler(service syncService, identityProvider IdentityProvider, metrics *observability.Metrics, options ...HandlerOption) http.Handler {
 	if identityProvider == nil {
 		identityProvider = NewIdentityProvider(false)
 	}
 	if metrics == nil {
 		metrics = observability.NewMetrics()
 	}
-	handler := &handler{service: service, identityProvider: identityProvider, metrics: metrics}
+	handler := &handler{service: service, identityProvider: identityProvider, metrics: metrics, logger: slog.Default()}
+	for _, option := range options {
+		if option != nil {
+			option(handler)
+		}
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/v1/shelf/list", handler.pull)
 	mux.HandleFunc("POST /api/v1/shelf/update", handler.upload)
@@ -48,6 +65,7 @@ type handler struct {
 	service          syncService
 	identityProvider IdentityProvider
 	metrics          *observability.Metrics
+	logger           *slog.Logger
 }
 
 type requestState struct {
@@ -76,7 +94,7 @@ func (h *handler) instrument(next http.Handler) http.Handler {
 			next.ServeHTTP(writer, request)
 		}
 		h.metrics.ObserveHTTP(state.route, request.Method, strconv.Itoa(writer.status), state.code, time.Since(started).Seconds())
-		slog.Default().Info("bookshelf request complete", "request_id", state.requestID, "route", state.route, "status", writer.status, "code", state.code)
+		h.logger.Info("bookshelf request complete", "request_id", state.requestID, "route", state.route, "status", writer.status, "code", state.code)
 	})
 }
 
@@ -113,7 +131,7 @@ func (h *handler) pull(response http.ResponseWriter, request *http.Request) {
 	if pullRequest.SyncID != "" {
 		source = "redis"
 	}
-	h.metrics.ObservePull(string(page.Mode), source)
+	h.metrics.ObservePull(string(page.Mode), source, page.SessionBytes)
 	h.writeJSON(response, request, http.StatusOK, pullResponse{responseMeta: h.meta(request), Page: page.Page, Mode: page.Mode, SyncID: page.SyncID, Items: bookDTOs(page.Items), NextPage: page.NextPage, CacheVersion: decimalPointer(page.CacheVersion)})
 }
 
@@ -150,7 +168,7 @@ func (h *handler) upload(response http.ResponseWriter, request *http.Request) {
 		return
 	}
 	if len(body.Items) > 200 {
-		h.writeErrorCode(response, request, http.StatusRequestEntityTooLarge, "BATCH_TOO_LARGE")
+		h.writeErrorCode(response, request, http.StatusRequestEntityTooLarge, "BATCH_LIMIT_EXCEEDED")
 		return
 	}
 	items, err := uploadItems(body.Items)
@@ -165,13 +183,7 @@ func (h *handler) upload(response http.ResponseWriter, request *http.Request) {
 		h.writeError(response, request, err)
 		return
 	}
-	changes := 0
-	for _, result := range outcome.Results {
-		if result.Status == domain.AppliedClientWins {
-			changes++
-		}
-	}
-	h.metrics.ObserveUpload(len(items), changes)
+	h.metrics.ObserveUpload(len(items), outcome.ChangedStates)
 	h.writeJSON(response, request, http.StatusOK, uploadResponse{responseMeta: h.meta(request), CacheVersion: strconv.FormatUint(outcome.CacheVersion, 10), ItemResults: itemResultDTOs(outcome.Results)})
 }
 
@@ -211,7 +223,7 @@ func (h *handler) writeJSON(response http.ResponseWriter, request *http.Request,
 	response.Header().Set("Content-Type", "application/json; charset=utf-8")
 	response.WriteHeader(status)
 	if err := json.NewEncoder(response).Encode(body); err != nil {
-		slog.Default().Error("bookshelf response encode failed", "request_id", requestStateFrom(request).requestID, "route", routeName(request))
+		h.logger.Error("bookshelf response encode failed", "request_id", requestStateFrom(request).requestID, "route", routeName(request))
 	}
 }
 

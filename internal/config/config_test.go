@@ -25,6 +25,11 @@ func TestLoadUsesDevelopmentDefaultsAndParsesConfiguredValues(t *testing.T) {
 	t.Setenv("REDIS_PASSWORD", "redis-secret")
 	t.Setenv("REDIS_DB", "2")
 	t.Setenv("KAFKA_BROKERS", "kafka-0:9092,kafka-1:9092")
+	t.Setenv("KAFKA_PUBLISH_TIMEOUT", "6s")
+	t.Setenv("KAFKA_TOPIC_PARTITIONS", "12")
+	t.Setenv("KAFKA_TOPIC_RETENTION", "72h")
+	t.Setenv("KAFKA_TOPIC_REPLICATION_FACTOR", "2")
+	t.Setenv("RELAY_HTTP_ADDR", ":9091")
 	t.Setenv("RELAY_LEASE_DURATION", "45s")
 	t.Setenv("RELAY_POLL_INTERVAL", "2s")
 	t.Setenv("RELAY_BATCH_SIZE", "75")
@@ -66,6 +71,9 @@ func TestLoadUsesDevelopmentDefaultsAndParsesConfiguredValues(t *testing.T) {
 	if strings.Join(cfg.KafkaBrokers, ",") != "kafka-0:9092,kafka-1:9092" {
 		t.Fatalf("KafkaBrokers = %v", cfg.KafkaBrokers)
 	}
+	if cfg.KafkaPublishTimeout != 6*time.Second || cfg.KafkaTopicPartitions != 12 || cfg.KafkaTopicRetention != 72*time.Hour || cfg.KafkaTopicReplicationFactor != 2 || cfg.RelayHTTPAddr != ":9091" {
+		t.Fatalf("Kafka/Relay HTTP config = (%v, %d, %v, %d, %q)", cfg.KafkaPublishTimeout, cfg.KafkaTopicPartitions, cfg.KafkaTopicRetention, cfg.KafkaTopicReplicationFactor, cfg.RelayHTTPAddr)
+	}
 	if cfg.RelayLeaseDuration != 45*time.Second || cfg.RelayPollInterval != 2*time.Second || cfg.RelayBatchSize != 75 || cfg.RelayMaxRetries != 7 || cfg.RelayInitialBackoff != 3*time.Second || cfg.RelayMaxBackoff != 2*time.Minute {
 		t.Fatalf("relay config = (%v, %v, %d, %d, %v, %v)", cfg.RelayLeaseDuration, cfg.RelayPollInterval, cfg.RelayBatchSize, cfg.RelayMaxRetries, cfg.RelayInitialBackoff, cfg.RelayMaxBackoff)
 	}
@@ -84,8 +92,21 @@ func TestLoadUsesLocalProcessDefaultsInTestMode(t *testing.T) {
 	if cfg.HTTPAddr != ":8080" || cfg.RedisDB != 0 {
 		t.Fatalf("process defaults = (%q, %d), want (:8080, 0)", cfg.HTTPAddr, cfg.RedisDB)
 	}
+	if cfg.KafkaPublishTimeout != 5*time.Second || cfg.KafkaTopicPartitions != 8 || cfg.KafkaTopicRetention != 7*24*time.Hour || cfg.KafkaTopicReplicationFactor != 1 || cfg.RelayHTTPAddr != ":8081" {
+		t.Fatalf("Kafka/Relay HTTP defaults = (%v, %d, %v, %d, %q)", cfg.KafkaPublishTimeout, cfg.KafkaTopicPartitions, cfg.KafkaTopicRetention, cfg.KafkaTopicReplicationFactor, cfg.RelayHTTPAddr)
+	}
 	if cfg.RelayLeaseDuration != 30*time.Second || cfg.RelayPollInterval != time.Second || cfg.RelayBatchSize != 100 || cfg.RelayMaxRetries != 5 || cfg.RelayInitialBackoff != time.Second || cfg.RelayMaxBackoff != time.Minute {
 		t.Fatalf("relay defaults = (%v, %v, %d, %d, %v, %v)", cfg.RelayLeaseDuration, cfg.RelayPollInterval, cfg.RelayBatchSize, cfg.RelayMaxRetries, cfg.RelayInitialBackoff, cfg.RelayMaxBackoff)
+	}
+}
+
+func TestLoadRelayRequiresLeaseToCoverBothTopicDeadlines(t *testing.T) {
+	t.Setenv("ENV", "test")
+	t.Setenv("RELAY_LEASE_DURATION", "10s")
+	t.Setenv("KAFKA_PUBLISH_TIMEOUT", "5s")
+
+	if _, err := config.LoadRelay(); err == nil || !strings.Contains(err.Error(), "two topic publish timeouts") {
+		t.Fatalf("LoadRelay() error = %v, want lease/publish-timeout validation", err)
 	}
 }
 

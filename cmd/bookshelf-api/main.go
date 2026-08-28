@@ -6,7 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
@@ -44,7 +44,8 @@ type dependencies struct {
 	openClusters  func(context.Context, config.Config) (map[string]*sql.DB, error)
 	closeClusters func(map[string]*sql.DB) error
 	openRedis     func(context.Context, config.Config) (redisConnection, shelfsync.SessionStore, error)
-	newMetrics    func(...observability.Readiness) *observability.Metrics
+	newMetrics    func([]observability.Readiness, map[string]*sql.DB) *observability.Metrics
+	newRepository func(mysqlstore.Observer) shelfsync.Repository
 	newHandler    func(apiSyncService, httpapi.IdentityProvider, *observability.Metrics) http.Handler
 	newServer     func(config.Config, http.Handler) httpServer
 	serve         func(context.Context, httpServer, time.Duration) error
@@ -65,11 +66,13 @@ func (resource redisResource) Ready(ctx context.Context) error {
 }
 
 func main() {
+	logger := observability.NewJSONLogger(os.Stderr, "bookshelf-api")
+	slog.SetDefault(logger)
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	err := execute(ctx)
 	stop()
 	if err != nil {
-		log.Printf("bookshelf API stopped: %v", err)
+		observability.LogProcessFailure(logger, err)
 		os.Exit(1)
 	}
 }
@@ -77,7 +80,7 @@ func main() {
 func execute(ctx context.Context) error {
 	cfg, err := config.LoadAPI()
 	if err != nil {
-		return err
+		return observability.CategorizeProcessError(observability.ProcessErrorConfig, err)
 	}
 	return run(ctx, cfg, productionDependencies())
 }
@@ -87,8 +90,11 @@ func productionDependencies() dependencies {
 		openClusters:  mysqlstore.OpenClusters,
 		closeClusters: mysqlstore.CloseClusters,
 		openRedis:     openRedis,
-		newMetrics: func(checks ...observability.Readiness) *observability.Metrics {
-			return observability.NewMetrics(observability.WithReadiness(checks...))
+		newMetrics: func(checks []observability.Readiness, pools map[string]*sql.DB) *observability.Metrics {
+			return observability.NewMetrics(observability.WithReadiness(checks...), observability.WithMySQLPools(pools))
+		},
+		newRepository: func(observer mysqlstore.Observer) shelfsync.Repository {
+			return mysqlstore.NewRepository(mysqlstore.WithObserver(observer))
 		},
 		newHandler: func(service apiSyncService, identity httpapi.IdentityProvider, metrics *observability.Metrics) http.Handler {
 			return httpapi.NewHandler(service, identity, metrics)
@@ -103,41 +109,41 @@ func productionDependencies() dependencies {
 func run(ctx context.Context, cfg config.Config, deps dependencies) (resultErr error) {
 	clusters, err := deps.openClusters(ctx, cfg)
 	if err != nil {
-		return fmt.Errorf("open MySQL writers: %w", err)
+		return fmt.Errorf("open MySQL writers: %w", observability.CategorizeProcessError(observability.ProcessErrorMySQL, err))
 	}
 	defer func() {
 		if err := deps.closeClusters(clusters); err != nil {
-			resultErr = errors.Join(resultErr, fmt.Errorf("close MySQL writers: %w", err))
+			resultErr = errors.Join(resultErr, fmt.Errorf("close MySQL writers: %w", observability.CategorizeProcessError(observability.ProcessErrorShutdown, err)))
 		}
 	}()
 
 	redisConnection, sessions, err := deps.openRedis(ctx, cfg)
 	if err != nil {
-		return fmt.Errorf("open Redis: %w", err)
+		return fmt.Errorf("open Redis: %w", observability.CategorizeProcessError(observability.ProcessErrorRedis, err))
 	}
 	defer func() {
 		if err := redisConnection.Close(); err != nil {
-			resultErr = errors.Join(resultErr, fmt.Errorf("close Redis: %w", err))
+			resultErr = errors.Join(resultErr, fmt.Errorf("close Redis: %w", observability.CategorizeProcessError(observability.ProcessErrorShutdown, err)))
 		}
 	}()
 
 	router, err := routing.New(cfg.SlotMap, clusters)
 	if err != nil {
-		return fmt.Errorf("create router: %w", err)
+		return fmt.Errorf("create router: %w", observability.CategorizeProcessError(observability.ProcessErrorRouting, err))
 	}
-	repository := mysqlstore.NewRepository()
-	service := shelfsync.NewService(router, repository, sessions)
 	checks := []observability.Readiness{
 		namedReadiness{name: "mysql-writer-0", ready: clusters["0"].PingContext},
 		namedReadiness{name: "mysql-writer-1", ready: clusters["1"].PingContext},
 		namedReadiness{name: "redis", ready: redisConnection.Ready},
 	}
-	metrics := deps.newMetrics(checks...)
+	metrics := deps.newMetrics(checks, clusters)
+	repository := deps.newRepository(metrics)
+	service := shelfsync.NewService(router, repository, sessions)
 	identity := httpapi.NewIdentityProvider(cfg.TrustedHeaders)
 	handler := deps.newHandler(service, identity, metrics)
 	server := deps.newServer(cfg, handler)
 	if err := deps.serve(ctx, server, cfg.ShutdownTimeout); err != nil {
-		return fmt.Errorf("serve HTTP: %w", err)
+		return fmt.Errorf("serve HTTP: %w", observability.CategorizeProcessError(observability.ProcessErrorHTTP, err))
 	}
 	return nil
 }

@@ -1,19 +1,39 @@
 package domain
 
 import (
+	"math"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
-const maxUploadItems = 200
+const (
+	maxUploadItems      = 200
+	maxBookNameRunes    = 255
+	maxAuthorRunes      = 255
+	maxCoverURIRunes    = 512
+	maxAnchorIDRunes    = 64
+	maxMySQLDateTime3MS = int64(253402300799999)
+)
 
 // EffectiveTime corrects a client operation timestamp using the observed
 // client-to-server clock offset. Old offline operations remain valid.
 func EffectiveTime(changedAtMS, clientNowMS, receivedAtMS int64) (int64, error) {
-	if changedAtMS <= 0 || clientNowMS <= 0 || changedAtMS > clientNowMS+300_000 {
+	if changedAtMS <= 0 || clientNowMS <= 0 || receivedAtMS <= 0 || receivedAtMS > maxMySQLDateTime3MS {
 		return 0, ErrInvalidTimestamp
 	}
-	return changedAtMS + (receivedAtMS - clientNowMS), nil
+	if changedAtMS > clientNowMS && changedAtMS-clientNowMS > 300_000 {
+		return 0, ErrInvalidTimestamp
+	}
+	delta := changedAtMS - clientNowMS
+	if delta > 0 && receivedAtMS > math.MaxInt64-delta {
+		return 0, ErrInvalidTimestamp
+	}
+	effective := receivedAtMS + delta
+	if effective <= 0 || effective > maxMySQLDateTime3MS {
+		return 0, ErrInvalidTimestamp
+	}
+	return effective, nil
 }
 
 // NormalizeUpload validates request-wide fields, corrects timestamps, and
@@ -80,7 +100,8 @@ func NormalizeUpload(req UploadRequest, receivedAt time.Time) (NormalizedUpload,
 }
 
 func validItemPosition(item UploadItem) bool {
-	if item.BookID == 0 {
+	if item.BookID == 0 || !validTextField(item.BookName, maxBookNameRunes) || !validTextField(item.Author, maxAuthorRunes) ||
+		!validTextField(item.CoverURI, maxCoverURIRunes) || !validTextField(item.AnchorID, maxAnchorIDRunes) {
 		return false
 	}
 	switch item.Type {
@@ -93,6 +114,10 @@ func validItemPosition(item UploadItem) bool {
 	default:
 		return false
 	}
+}
+
+func validTextField(value string, maximum int) bool {
+	return utf8.ValidString(value) && utf8.RuneCountInString(value) <= maximum
 }
 
 func isCanonicalUUID(value string) bool {

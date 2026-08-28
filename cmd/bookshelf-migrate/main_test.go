@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/snailGoing/CloudBook/internal/config"
+	"github.com/snailGoing/CloudBook/internal/observability"
 	mysqlstore "github.com/snailGoing/CloudBook/internal/storage/mysql"
 )
 
@@ -31,6 +32,9 @@ func TestRunPropagatesMigrationFailureAndClosesPools(t *testing.T) {
 	err := run(context.Background(), config.Config{}, deps)
 	if !errors.Is(err, wantErr) {
 		t.Fatalf("run() error = %v, want %v", err, wantErr)
+	}
+	if got := observability.ProcessErrorCodeOf(err); got != observability.ProcessErrorMigration {
+		t.Fatalf("run() error category = %q, want %q", got, observability.ProcessErrorMigration)
 	}
 	if closed != 1 {
 		t.Fatalf("close calls = %d, want 1", closed)
@@ -77,6 +81,9 @@ func TestRunReturnsSchemaMismatchAndStillClosesPools(t *testing.T) {
 	err := run(context.Background(), config.Config{}, deps)
 	if err == nil || !strings.Contains(err.Error(), "schema version mismatch") {
 		t.Fatalf("run() error = %v, want schema mismatch", err)
+	}
+	if got := observability.ProcessErrorCodeOf(err); got != observability.ProcessErrorMigration {
+		t.Fatalf("run() error category = %q, want %q", got, observability.ProcessErrorMigration)
 	}
 	if closed != 1 {
 		t.Fatalf("close calls = %d, want 1", closed)
