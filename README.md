@@ -91,6 +91,19 @@ curl --fail --get 'http://127.0.0.1:8080/api/v1/shelf/list' \
 For a multi-page response, use only the returned `sync_id` and `next_page` on
 subsequent requests. `cache_ver` appears only on the final page.
 
+## 双设备 Web 同步验证台
+
+本地 Compose 环境默认启用内嵌验证台。用两个浏览器标签页打开同一账号，分别模拟 A、B 两台设备：
+
+```text
+http://127.0.0.1:8080/demo?device=A&user_id=1001
+http://127.0.0.1:8080/demo?device=B&user_id=1001
+```
+
+先在 A 设备新增书籍并同步，再到 B 设备同步以查看新增结果；随后可在 B 设备修改阅读进度并同步，回到 A 设备同步检查进度。删除操作也采用相同步骤验证。移动端页面支持下拉触发同步，桌面端和移动端都可以使用“立即同步”按钮。
+
+验证台通过 `X-User-ID` 和 `X-Device-ID` 请求头直接调用同源 API，仅用于本地开发或受控测试环境。生产部署必须设置 `DEMO_UI_ENABLED=false`，并同时关闭 `DEV_TRUSTED_HEADERS`。
+
 ## Verification
 
 Run the complete local verification matrix from the repository root:

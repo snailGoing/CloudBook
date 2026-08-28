@@ -92,6 +92,8 @@ services:
         COMMAND: bookshelf-api
         GOPROXY: ${GOPROXY:-https://proxy.golang.org,direct}
     env_file: *local-environment
+    environment:
+      DEMO_UI_ENABLED: ${DEMO_UI_ENABLED:-true}
     depends_on:
       mysql-00:
         condition: service_healthy

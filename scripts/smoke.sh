@@ -30,6 +30,13 @@ request() {
   fi
 }
 
+demo_status=$(curl -sS -o "$work_dir/demo.html" -w '%{http_code}' \
+  "$base_url/demo?device=A&user_id=$user_id")
+if [[ "$demo_status" != 200 ]] || ! grep -q 'CloudBook' "$work_dir/demo.html"; then
+  echo "smoke: demo returned $demo_status or invalid document" >&2
+  exit 1
+fi
+
 make_batch() {
   local output=$1
   local first=$2
