@@ -8,6 +8,7 @@ build:
 
 test: test-identity
 	go test -count=1 ./...
+	node --test scripts/demo_sync.test.mjs scripts/load_helpers.test.mjs
 
 test-identity:
 	bash scripts/check-repository-identity.sh
