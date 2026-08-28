@@ -1,181 +1,158 @@
-# Dual-Device Web Sync Demo Design
+# 双设备 Web 云同步验证台设计
 
-## Goal
+## 目标
 
-Add a lightweight browser-based verification console to `bookshelf-api` so two
-independent pages can act as devices A and B for the same account. Each page
-must use the real shelf pull and upload APIs, retain its own local sync state,
-and make cross-device ADD, progress, and REMOVE behavior visible without a
-separate frontend build tool.
+在 `bookshelf-api` 中增加一个轻量浏览器验证台，让两个相互独立的页面
+分别模拟同一账号下的设备 A 和设备 B。每个页面必须调用真实的书架拉取与
+上传接口，保存各自的本地同步状态，并直观展示跨设备新增、进度更新和删除
+操作，不引入独立的前端构建工具。
 
-## Scope
+## 范围
 
-The demo is an operational verification surface, not an end-user reader. It
-includes:
+验证台是面向开发与验收的操作界面，不是面向最终用户的阅读器。范围包括：
 
-- one device per browser tab, selected by `device=A` or `device=B`;
-- a shared positive decimal `user_id` in the URL;
-- local book state, pending operations, cache version, and last-sync status;
-- ADD, progress, and REMOVE controls;
-- pull-to-sync on touch devices and an explicit sync command on every viewport;
-- an action that opens the peer device with the same account;
-- complete pull pagination, tombstone handling, version-stale recovery, and
-  stable error-code display.
+- 每个浏览器标签页模拟一个设备，通过 `device=A` 或 `device=B` 选择；
+- URL 中携带两端共享的正十进制 `user_id`；
+- 保存本地书架、待上传操作、缓存版本和最近同步状态；
+- 支持新增书籍、更新阅读进度和删除书籍；
+- 触摸设备支持下拉同步，所有视口都提供明确的同步命令；
+- 可以用同一账号打开另一设备页面；
+- 完整处理拉取分页、删除墓碑、版本过期恢复和稳定错误码展示。
 
-It does not add user authentication, a general administration console, service
-worker/offline installation, or a production reader UI.
+本功能不增加用户认证、通用管理后台、Service Worker 离线安装能力或生产级
+阅读器界面。
 
-## Architecture
+## 架构
 
-The existing Go API serves embedded static assets under `/demo`. The demo uses
-plain HTML, CSS, and JavaScript modules, avoiding Node package management and a
-separate deployment. Same-origin requests call:
+现有 Go API 在 `/demo` 下提供内嵌静态资源。验证台使用原生 HTML、CSS 和
+JavaScript 模块，不需要 Node 包管理或独立部署。页面通过同源请求调用：
 
-- `GET /api/v1/shelf/list` for full and delta pulls;
-- `POST /api/v1/shelf/update` for pending local operations;
-- `GET /health/ready` for the displayed service status.
+- `GET /api/v1/shelf/list`：完整拉取和增量拉取；
+- `POST /api/v1/shelf/update`：上传本地待处理操作；
+- `GET /health/ready`：展示服务就绪状态。
 
-The implementation is split by responsibility:
+实现按职责拆分：
 
-- a Go demo handler owns embedded assets, media types, the enable switch, and
-  HTTP routing;
-- a pure JavaScript sync module owns device state, operation construction,
-  pagination, delta application, and stale-version retry;
-- a DOM module owns gestures, rendering, dialogs, controls, and status text;
-- CSS owns the responsive mobile-first device layout.
+- Go 验证台处理器负责内嵌资源、媒体类型、启用开关和 HTTP 路由；
+- 纯 JavaScript 同步模块负责设备状态、操作构造、分页、增量合并和版本过期
+  重试；
+- DOM 模块负责手势、渲染、对话框、控件和状态文本；
+- CSS 负责移动优先的响应式设备页面布局。
 
-## Serving And Configuration
+## 服务与配置
 
-`Config` gains `DemoUIEnabled`, loaded from `DEMO_UI_ENABLED`. Direct process
-startup defaults it to `false`. Local Compose sets the default to `true`, while
-still allowing an explicit environment override.
+`Config` 新增 `DemoUIEnabled`，从 `DEMO_UI_ENABLED` 读取。直接启动进程时
+默认值为 `false`；本地 Compose 默认设为 `true`，同时允许环境变量显式
+覆盖。
 
-`httpapi.NewHandler` receives the value through a `WithDemoUI` handler option.
-When enabled, these GET routes serve embedded resources:
+`httpapi.NewHandler` 通过 `WithDemoUI` 选项接收该配置。启用时以下 GET
+路由提供内嵌资源：
 
-- `/demo` and `/demo/` serve the application document;
-- `/demo/app.css`, `/demo/app.mjs`, `/demo/sync.mjs`, and a local bitmap cover
-  fallback serve immutable demo assets.
+- `/demo` 和 `/demo/` 返回应用文档；
+- `/demo/app.css`、`/demo/app.mjs`、`/demo/sync.mjs` 和本地位图封面
+  占位资源返回不可变静态内容。
 
-When disabled, every `/demo` route returns the API's stable JSON `NOT_FOUND`
-response. Existing API, health, and metrics routes retain their behavior.
+禁用时，所有 `/demo` 路由返回 API 的稳定 JSON `NOT_FOUND` 响应。现有
+API、健康检查和指标路由行为保持不变。
 
-The demo sends `X-User-ID` and a fixed canonical UUID in `X-Device-ID`. It is
-therefore intended for the local trusted-header environment. If trusted-header
-identity is disabled, synchronization visibly fails with `UNAUTHORIZED`; the
-demo must not invent an authentication bypass.
+验证台发送 `X-User-ID` 和固定规范 UUID 格式的 `X-Device-ID`，因此用于
+本地可信请求头环境。若可信请求头身份功能未启用，同步必须明确显示
+`UNAUTHORIZED`，验证台不得绕过认证。
 
-## Device Identity And Local State
+## 设备身份与本地状态
 
-Device A and device B map to two fixed canonical UUIDs. The page rejects any
-other device query value and any `user_id` that is not a positive JavaScript
-safe integer represented as decimal text.
+设备 A 和设备 B 分别映射到两个固定的规范 UUID。页面拒绝其他设备参数，也
+拒绝不是正数、不是 JavaScript 安全整数或不是十进制文本的 `user_id`。
 
-State is stored in `sessionStorage` under a key containing both account and
-device. Separate tabs therefore retain independent:
+状态保存在 `sessionStorage` 中，键名同时包含账号和设备。不同标签页分别
+保存：
 
-- `cacheVersion`, initially absent;
-- canonical books indexed by decimal `book_id`;
-- pending operations in creation order;
-- last successful sync time.
+- `cacheVersion`，初始不存在；
+- 以十进制 `book_id` 为键的服务端书籍状态；
+- 按创建顺序保存的待上传操作；
+- 最近一次成功同步时间。
 
-Rendering overlays pending local operations on canonical books. This makes a
-local edit visible immediately while keeping the pending marker until the
-server accepts and reconciles it.
+渲染时将待上传操作叠加在服务端书籍状态之上。本地编辑立即可见，但在服务端
+接受并完成对账前始终显示待上传标记。
 
-## Synchronization Flow
+## 同步流程
 
-A sync starts from either a downward pull gesture at the top of the list or the
-explicit sync command. Only one sync may run per page.
+用户在列表顶部下拉，或点击同步命令时启动同步。每个页面同一时间只允许一个
+同步任务运行。
 
-1. If the page has no cache version, perform a full pull and collect every page
-   using only the returned `sync_id` and `next_page` values.
-2. If pending operations exist, upload them with the page's current cache
-   version and device identity.
-3. On `CACHE_VER_STALE`, perform a delta pull from the current local version,
-   apply the returned updates and tombstones, then retry the same pending batch
-   once with the new version.
-4. After a successful upload, perform a full pull to reconcile the displayed
-   list with the authoritative server state.
-5. Without pending operations, perform a delta pull from the local version and
-   apply every returned page.
-6. Persist state only after each successful protocol step. Remove pending
-   operations only after a successful upload response.
+1. 页面没有缓存版本时，执行完整拉取；后续分页只使用返回的 `sync_id` 和
+   `next_page`，直到取得最终页。
+2. 存在待上传操作时，使用页面当前缓存版本和设备身份上传。
+3. 收到 `CACHE_VER_STALE` 时，从当前本地版本执行增量拉取，应用更新和删除
+   墓碑，再使用新版本对同一批待处理操作重试一次。
+4. 上传成功后执行一次完整拉取，使页面列表与服务端权威状态一致。
+5. 没有待上传操作时，从本地版本执行增量拉取并应用全部分页。
+6. 每个协议步骤成功后才持久化状态；只有上传响应成功后才删除待上传操作。
 
-An ADD creates a complete shelf item, progress creates a progress operation for
-an existing book, and REMOVE creates a tombstone operation. Operation IDs are
-canonical random UUIDs and operation timestamps use the browser clock. Book IDs
-are positive decimal strings and are generated within JavaScript's safe integer
-range for demo-created books.
+新增操作构造完整书架条目，进度操作针对现有书籍更新阅读位置，删除操作产生
+墓碑。操作 ID 使用规范随机 UUID，操作时间使用浏览器时钟。验证台创建的书籍
+ID 是 JavaScript 安全整数范围内的正十进制字符串。
 
-## Page Design
+## 页面设计
 
-The page is a quiet, work-focused sync console rather than a marketing page.
-It has four unframed regions:
+页面是安静、工作导向的同步控制台，不采用营销页布局。页面由四个不嵌套的
+区域组成：
 
-1. A compact header identifies CloudBook, device A or B, account, connection
-   state, peer-device action, and sync command.
-2. A narrow status band shows cloud cache version, pending count, and last sync.
-3. The main list shows a real or fallback bitmap cover, title, author, reading
-   progress, last operation, and pending state. Row actions update progress or
-   remove the book. Empty, loading, syncing, and error states have stable
-   dimensions so the layout does not jump.
-4. A compact activity strip reports the most recent protocol result and stable
-   server error code. An add command opens a focused modal for book metadata.
+1. 紧凑页头展示 CloudBook、设备 A/B、账号、连接状态、打开另一设备和同步
+   命令。
+2. 窄状态栏展示云端缓存版本、待上传数量和最近同步时间。
+3. 主列表展示真实封面或本地位图占位封面、书名、作者、阅读进度、最近操作和
+   待上传状态。行操作用于更新进度或删除书籍。空状态、加载状态、同步状态和
+   错误状态使用稳定尺寸，避免布局跳动。
+4. 紧凑活动栏展示最近一次协议结果和稳定服务端错误码；新增命令打开聚焦的
+   书籍信息对话框。
 
-Desktop uses a dense centered list. Mobile uses the full viewport with touch
-targets, a pull indicator, and a fixed add command that does not cover list
-content. Text must wrap without overlapping controls. Colors use neutral UI
-surfaces with distinct green success, amber pending, and red error states.
+桌面端使用紧凑的居中列表。移动端占满视口，提供足够触摸尺寸、下拉提示器和
+不会遮住列表内容的固定新增命令。文本必须换行且不能覆盖控件。配色以中性
+界面为主，并用绿色、琥珀色和红色分别表达成功、待处理和错误。
 
-## Error Handling
+## 错误处理
 
-Network errors, invalid JSON, HTTP errors, and protocol-shape errors keep local
-pending operations intact. The activity strip reports a concise Chinese
-message and the stable API code when present. A stale version is handled only
-once per sync; a second stale response stops and remains visible rather than
-looping. Invalid URL identity inputs prevent API calls and show a correction
-message.
+网络错误、非法 JSON、HTTP 错误和协议结构错误都必须保留本地待上传操作。
+活动栏显示简洁中文信息，并在服务端返回时显示稳定 API 错误码。每次同步只
+处理一次版本过期；第二次收到版本过期时停止并显示错误，禁止循环重试。
+URL 中身份参数非法时禁止发起 API 请求，并显示修正提示。
 
-Pull pagination rejects missing or non-advancing `next_page`, missing
-`sync_id`, and responses without a final `cache_ver`. These failures never
-partially replace the canonical local list.
+拉取分页必须拒绝缺失或不递增的 `next_page`、缺失的 `sync_id`，以及最终
+页缺少 `cache_ver` 的响应。这些错误不得用部分结果替换本地服务端书籍状态。
 
-## Test Strategy
+## 测试策略
 
-Development follows red-green-refactor.
+开发严格遵循红灯、绿灯、重构循环。
 
-JavaScript tests use `node:test` against the pure sync module and prove:
+JavaScript 使用 `node:test` 测试纯同步模块，覆盖：
 
-- device/query validation and per-device storage keys;
-- full pull pagination and final cache-version capture;
-- delta updates and REMOVE tombstones;
-- upload request construction and pending preservation on failure;
-- one stale-version pull-and-retry cycle;
-- no second retry and no partial state commit on malformed responses.
+- 设备参数、账号参数和按设备隔离的存储键验证；
+- 完整拉取分页以及最终缓存版本获取；
+- 增量更新与删除墓碑应用；
+- 上传请求构造以及失败时保留待上传操作；
+- 一次版本过期拉取和上传重试；
+- 第二次版本过期不再重试，非法响应不提交部分状态。
 
-Go tests prove:
+Go 测试覆盖：
 
-- demo routes return `NOT_FOUND` while disabled;
-- enabled routes serve the document, modules, stylesheet, and bitmap with the
-  expected content types;
-- API method and route handling remains unchanged;
-- config parsing and Compose configuration expose the enable switch correctly.
+- 禁用验证台时返回 `NOT_FOUND`；
+- 启用后返回应用文档、JavaScript 模块、样式表和正确媒体类型的位图；
+- 现有 API 方法与路由处理不变；
+- 配置解析和 Compose 配置正确暴露启用开关。
 
-Final verification includes all existing unit, race, vet, Node, integration,
-Compose, and smoke checks. The rebuilt API is then exercised in a real browser
-with separate A and B pages against the running Compose environment. Desktop
-and mobile screenshots verify nonblank rendering, no overlap, pull interaction,
-ADD synchronization, progress synchronization, and REMOVE synchronization.
+最终验证包括已有单元测试、竞态测试、vet、Node、集成测试、Compose 和
+smoke 检查。重建 API 后，在真实浏览器中分别打开 A、B 页面连接运行中的
+Compose 环境。桌面端和移动端截图必须验证页面非空、元素不重叠、下拉交互、
+新增同步、进度同步和删除同步。
 
-## Acceptance Criteria
+## 验收标准
 
-- Opening device A and its peer-device link creates two independent pages for
-  the same account and different canonical device IDs.
-- An ADD queued and synced on A appears on B only after B syncs.
-- A progress update from B appears on A after A syncs.
-- A REMOVE from A disappears from B after B syncs.
-- Refreshing either tab restores that device's local state and pending work.
-- Touch pull-to-sync and the explicit sync command execute the same protocol.
-- The demo is absent when disabled and requires no frontend build step when
-  enabled.
+- 打开设备 A 并使用“打开另一设备”后，得到同一账号、不同规范设备 ID 的两个
+  独立页面。
+- A 新增并同步的书籍，只有在 B 执行同步后才出现在 B 页面。
+- B 更新的阅读进度，在 A 执行同步后出现在 A 页面。
+- A 删除的书籍，在 B 执行同步后从 B 页面移除。
+- 刷新任一标签页可恢复该设备的本地状态和待上传工作。
+- 触摸下拉同步与明确的同步命令执行同一套协议。
+- 禁用时验证台不可访问；启用时不需要前端构建步骤。
