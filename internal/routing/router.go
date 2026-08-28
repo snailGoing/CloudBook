@@ -47,7 +47,11 @@ func New(slotMap [256]string, clusters map[string]*sql.DB) (*Router, error) {
 		}
 	}
 
-	router := &Router{slotMap: slotMap, clusters: clusters}
+	ownedClusters := make(map[string]*sql.DB, len(clusters))
+	for clusterID, writer := range clusters {
+		ownedClusters[clusterID] = writer
+	}
+	router := &Router{slotMap: slotMap, clusters: ownedClusters}
 	for i := range router.stateTables {
 		router.stateTables[i] = fmt.Sprintf("user_book_state_%03d", i)
 	}

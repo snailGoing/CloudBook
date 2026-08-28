@@ -75,6 +75,25 @@ func TestRouterRejectsNilClusterWriter(t *testing.T) {
 	}
 }
 
+func TestRouterOwnsValidatedClusterAssignments(t *testing.T) {
+	// Break caught: retaining the caller-owned map lets a later mutation replace
+	// a validated writer with an unvalidated or nil connection.
+	writer0 := &sql.DB{}
+	writer1 := &sql.DB{}
+	clusters := map[string]*sql.DB{"0": writer0, "1": writer1}
+	router, err := routing.New(alternatingSlots(), clusters)
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+
+	routeBefore := router.Route(42)
+	clusters[routeBefore.ClusterID] = &sql.DB{}
+	routeAfter := router.Route(42)
+	if routeAfter.Writer != routeBefore.Writer {
+		t.Fatalf("Route(42).Writer changed after caller map mutation")
+	}
+}
+
 func alternatingSlots() [256]string {
 	var slots [256]string
 	for i := range slots {

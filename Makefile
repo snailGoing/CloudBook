@@ -13,7 +13,7 @@ test-race:
 	go test -race -count=1 ./...
 
 test-integration:
-	@if [ -d test/integration ]; then go test -tags=integration -count=1 ./test/integration/...; else echo "Task 10 integration tests not present; skipping"; fi
+	go test -tags=integration -count=1 ./tests/integration/...
 
 up:
 	docker compose -f deploy/compose.yaml up --build -d
@@ -25,4 +25,4 @@ migrate:
 	go run ./cmd/bookshelf-migrate
 
 smoke:
-	@if [ -x scripts/smoke.sh ]; then scripts/smoke.sh; else echo "Task 10 smoke script not present; skipping"; fi
+	scripts/smoke.sh

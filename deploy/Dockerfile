@@ -3,7 +3,8 @@ FROM golang:1.23-bookworm AS build
 
 WORKDIR /src
 COPY go.mod go.sum ./
-RUN go mod download
+ARG GOPROXY=https://proxy.golang.org,direct
+RUN GOPROXY="$GOPROXY" go mod download
 COPY cmd ./cmd
 COPY internal ./internal
 

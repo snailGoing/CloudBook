@@ -1,31 +1,33 @@
+x-local-environment: &local-environment
+  - path: ../.env
+    required: false
+
 services:
   mysql-00:
     image: mysql:8.4
-    environment:
-      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-}
-      MYSQL_DATABASE: ${MYSQL_DATABASE:-bookshelf}
-      MYSQL_USER: ${MYSQL_APP_USER:-}
-      MYSQL_PASSWORD: ${MYSQL_APP_PASSWORD:-}
+    command: ["--log-bin-trust-function-creators=1"]
+    env_file: *local-environment
     healthcheck:
       test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p$$MYSQL_ROOT_PASSWORD --silent"]
       interval: 5s
       timeout: 3s
       retries: 30
+    ports:
+      - "127.0.0.1:${MYSQL_CLUSTER_0_PORT:-33060}:3306"
     volumes:
       - mysql-00-data:/var/lib/mysql
 
   mysql-01:
     image: mysql:8.4
-    environment:
-      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-}
-      MYSQL_DATABASE: ${MYSQL_DATABASE:-bookshelf}
-      MYSQL_USER: ${MYSQL_APP_USER:-}
-      MYSQL_PASSWORD: ${MYSQL_APP_PASSWORD:-}
+    command: ["--log-bin-trust-function-creators=1"]
+    env_file: *local-environment
     healthcheck:
       test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -uroot -p$$MYSQL_ROOT_PASSWORD --silent"]
       interval: 5s
       timeout: 3s
       retries: 30
+    ports:
+      - "127.0.0.1:${MYSQL_CLUSTER_1_PORT:-33061}:3306"
     volumes:
       - mysql-01-data:/var/lib/mysql
 
@@ -37,6 +39,8 @@ services:
       interval: 5s
       timeout: 3s
       retries: 30
+    ports:
+      - "127.0.0.1:${REDIS_PORT:-6379}:6379"
     volumes:
       - redis-data:/data
 
@@ -45,10 +49,11 @@ services:
     environment:
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
-      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
-      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_LISTENERS: INTERNAL://:9092,CONTROLLER://:9093,EXTERNAL://:29092
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9092,EXTERNAL://127.0.0.1:${KAFKA_EXTERNAL_PORT:-29092}
       KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
-      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT
       KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
       KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
@@ -59,6 +64,8 @@ services:
       interval: 5s
       timeout: 5s
       retries: 30
+    ports:
+      - "127.0.0.1:${KAFKA_EXTERNAL_PORT:-29092}:29092"
     volumes:
       - kafka-data:/var/lib/kafka/data
 
@@ -68,15 +75,8 @@ services:
       dockerfile: deploy/Dockerfile
       args:
         COMMAND: bookshelf-migrate
-    environment: &process-environment
-      ENV: development
-      MYSQL_CLUSTER_0_DSN: ${MYSQL_APP_USER:-}:${MYSQL_APP_PASSWORD:-}@tcp(mysql-00:3306)/${MYSQL_DATABASE:-bookshelf}
-      MYSQL_CLUSTER_1_DSN: ${MYSQL_APP_USER:-}:${MYSQL_APP_PASSWORD:-}@tcp(mysql-01:3306)/${MYSQL_DATABASE:-bookshelf}
-      MYSQL_MAX_OPEN_CONNS: ${MYSQL_MAX_OPEN_CONNS:-40}
-      MYSQL_MAX_IDLE_CONNS: ${MYSQL_MAX_IDLE_CONNS:-20}
-      MYSQL_CONN_MAX_LIFETIME: ${MYSQL_CONN_MAX_LIFETIME:-30m}
-      MYSQL_CONN_MAX_IDLE_TIME: ${MYSQL_CONN_MAX_IDLE_TIME:-5m}
-      SHUTDOWN_TIMEOUT: ${SHUTDOWN_TIMEOUT:-20s}
+        GOPROXY: ${GOPROXY:-https://proxy.golang.org,direct}
+    env_file: *local-environment
     depends_on:
       mysql-00:
         condition: service_healthy
@@ -90,14 +90,8 @@ services:
       dockerfile: deploy/Dockerfile
       args:
         COMMAND: bookshelf-api
-    environment:
-      <<: *process-environment
-      HTTP_ADDR: :8080
-      REDIS_ADDR: redis:6379
-      REDIS_USERNAME: ${REDIS_USERNAME:-}
-      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
-      REDIS_DB: ${REDIS_DB:-0}
-      DEV_TRUSTED_HEADERS: ${DEV_TRUSTED_HEADERS:-true}
+        GOPROXY: ${GOPROXY:-https://proxy.golang.org,direct}
+    env_file: *local-environment
     depends_on:
       mysql-00:
         condition: service_healthy
@@ -108,7 +102,7 @@ services:
       migrate:
         condition: service_completed_successfully
     ports:
-      - "${API_PORT:-8080}:8080"
+      - "127.0.0.1:${API_PORT:-8080}:8080"
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/health/live"]
       interval: 5s
@@ -121,15 +115,8 @@ services:
       dockerfile: deploy/Dockerfile
       args:
         COMMAND: outbox-relay
-    environment:
-      <<: *process-environment
-      KAFKA_BROKERS: kafka:9092
-      RELAY_LEASE_DURATION: ${RELAY_LEASE_DURATION:-30s}
-      RELAY_POLL_INTERVAL: ${RELAY_POLL_INTERVAL:-1s}
-      RELAY_BATCH_SIZE: ${RELAY_BATCH_SIZE:-100}
-      RELAY_MAX_RETRIES: ${RELAY_MAX_RETRIES:-5}
-      RELAY_INITIAL_BACKOFF: ${RELAY_INITIAL_BACKOFF:-1s}
-      RELAY_MAX_BACKOFF: ${RELAY_MAX_BACKOFF:-1m}
+        GOPROXY: ${GOPROXY:-https://proxy.golang.org,direct}
+    env_file: *local-environment
     depends_on:
       mysql-00:
         condition: service_healthy

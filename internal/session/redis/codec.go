@@ -9,9 +9,15 @@ import (
 	"github.com/snailGoing/CloudBook/internal/domain"
 )
 
+// MaxDecodedPageBytes bounds one 200-item page after decompression. It is
+// intentionally larger than the maximum JSON representation of schema-sized
+// book fields while preventing a small corrupted Redis value from expanding
+// without limit.
+const MaxDecodedPageBytes = 1 << 20
+
 var (
 	pageEncoder, _ = zstd.NewWriter(nil)
-	pageDecoder, _ = zstd.NewReader(nil)
+	pageDecoder, _ = zstd.NewReader(nil, zstd.WithDecoderMaxMemory(MaxDecodedPageBytes))
 )
 
 // EncodePage serializes a session page as JSON compressed with Zstandard.
