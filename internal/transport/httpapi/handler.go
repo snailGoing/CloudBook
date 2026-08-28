@@ -58,6 +58,8 @@ func NewHandler(service syncService, identityProvider IdentityProvider, metrics 
 	mux.HandleFunc("GET /health/live", handler.live)
 	mux.HandleFunc("GET /health/ready", handler.ready)
 	mux.Handle("GET /metrics", metrics.PrometheusHandler())
+	mux.HandleFunc("GET /demo", handler.serveDemo)
+	mux.HandleFunc("GET /demo/", handler.serveDemo)
 	return handler.instrument(mux)
 }
 
@@ -66,6 +68,7 @@ type handler struct {
 	identityProvider IdentityProvider
 	metrics          *observability.Metrics
 	logger           *slog.Logger
+	demoUIEnabled    bool
 }
 
 type requestState struct {
@@ -369,6 +372,9 @@ func optionalDecimalUint64(value string) (uint64, error) {
 }
 
 func routeName(request *http.Request) string {
+	if request.URL.Path == "/demo" || strings.HasPrefix(request.URL.Path, "/demo/") {
+		return "demo"
+	}
 	switch request.URL.Path {
 	case "/api/v1/shelf/list":
 		return "shelf_list"
@@ -386,6 +392,9 @@ func routeName(request *http.Request) string {
 }
 
 func routeMethod(path string) (string, bool) {
+	if path == "/demo" || strings.HasPrefix(path, "/demo/") {
+		return http.MethodGet, true
+	}
 	switch path {
 	case "/api/v1/shelf/list", "/health/live", "/health/ready", "/metrics":
 		return http.MethodGet, true

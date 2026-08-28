@@ -1,0 +1,14 @@
+:root {
+  color: #202522;
+  background: #f3f5f2;
+  font-family: system-ui, sans-serif;
+}
+
+body {
+  margin: 0;
+}
+
+main {
+  width: min(100% - 32px, 760px);
+  margin: 48px auto;
+}

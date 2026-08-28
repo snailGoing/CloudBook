@@ -177,6 +177,37 @@ func TestIdentityHealthReadinessAndMetrics(t *testing.T) {
 	}
 }
 
+func TestDemoUIRequiresEnableOptionAndServesEmbeddedAssets(t *testing.T) {
+	t.Parallel()
+	disabled := httpapi.NewHandler(&fakeService{}, httpapi.NewIdentityProvider(false), observability.NewMetrics())
+	assertError(t, serve(disabled, httptest.NewRequest(http.MethodGet, "/demo", nil)), http.StatusNotFound, "NOT_FOUND")
+
+	enabled := httpapi.NewHandler(&fakeService{}, httpapi.NewIdentityProvider(false), observability.NewMetrics(), httpapi.WithDemoUI(true))
+	for _, test := range []struct {
+		path        string
+		contentType string
+		body        string
+	}{
+		{path: "/demo?device=A&user_id=9000000000001", contentType: "text/html", body: "CloudBook"},
+		{path: "/demo/", contentType: "text/html", body: "CloudBook"},
+		{path: "/demo/app.css", contentType: "text/css"},
+		{path: "/demo/app.mjs", contentType: "text/javascript"},
+		{path: "/demo/sync.mjs", contentType: "text/javascript"},
+		{path: "/demo/default-cover.png", contentType: "image/png"},
+	} {
+		response := serve(enabled, httptest.NewRequest(http.MethodGet, test.path, nil))
+		if response.Code != http.StatusOK || !strings.HasPrefix(response.Header().Get("Content-Type"), test.contentType) || (test.body != "" && !strings.Contains(response.Body.String(), test.body)) {
+			t.Fatalf("GET %s = status %d, type %q, body %q", test.path, response.Code, response.Header().Get("Content-Type"), response.Body.String())
+		}
+	}
+	assertError(t, serve(enabled, httptest.NewRequest(http.MethodGet, "/demo/missing.js", nil)), http.StatusNotFound, "NOT_FOUND")
+	response := serve(enabled, httptest.NewRequest(http.MethodPost, "/demo", nil))
+	assertError(t, response, http.StatusMethodNotAllowed, "METHOD_NOT_ALLOWED")
+	if allow := response.Header().Get("Allow"); allow != http.MethodGet {
+		t.Fatalf("POST /demo Allow = %q, want GET", allow)
+	}
+}
+
 func TestStorageFailuresBecomeUnavailableAndOnlyRedisIncrementsRedisMetric(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct {

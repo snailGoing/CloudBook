@@ -62,6 +62,7 @@ func TestRunWiresExactReadinessAndFailClosedIdentity(t *testing.T) {
 	var repositoryObserver mysqlstore.Observer
 	var wiredMetrics *observability.Metrics
 	var identity httpapi.IdentityProvider
+	var demoUIEnabled bool
 	started := make(chan struct{})
 	deps := testDependencies()
 	deps.openClusters = func(context.Context, config.Config) (map[string]*sql.DB, error) {
@@ -80,8 +81,9 @@ func TestRunWiresExactReadinessAndFailClosedIdentity(t *testing.T) {
 		repositoryObserver = observer
 		return mysqlstore.NewRepository()
 	}
-	deps.newHandler = func(_ apiSyncService, got httpapi.IdentityProvider, _ *observability.Metrics) http.Handler {
+	deps.newHandler = func(_ apiSyncService, got httpapi.IdentityProvider, _ *observability.Metrics, gotDemoUIEnabled bool) http.Handler {
 		identity = got
+		demoUIEnabled = gotDemoUIEnabled
 		return http.NewServeMux()
 	}
 	deps.serve = func(ctx context.Context, _ httpServer, _ time.Duration) error {
@@ -136,6 +138,9 @@ func TestRunWiresExactReadinessAndFailClosedIdentity(t *testing.T) {
 	}
 	if redis.closeCalls != 1 {
 		t.Fatalf("Redis close calls = %d, want 1", redis.closeCalls)
+	}
+	if !demoUIEnabled {
+		t.Fatal("demo UI enabled = false, want configured true passed to handler")
 	}
 }
 
@@ -221,7 +226,7 @@ func testConfig() config.Config {
 	for index := range slots {
 		slots[index] = string(rune('0' + index%2))
 	}
-	return config.Config{HTTPAddr: ":0", SlotMap: slots, ShutdownTimeout: time.Second}
+	return config.Config{HTTPAddr: ":0", SlotMap: slots, ShutdownTimeout: time.Second, DemoUIEnabled: true}
 }
 
 func testDependencies() dependencies {
@@ -238,8 +243,8 @@ func testDependencies() dependencies {
 		newRepository: func(observer mysqlstore.Observer) shelfsync.Repository {
 			return mysqlstore.NewRepository(mysqlstore.WithObserver(observer))
 		},
-		newHandler: func(service apiSyncService, identity httpapi.IdentityProvider, metrics *observability.Metrics) http.Handler {
-			return httpapi.NewHandler(service, identity, metrics)
+		newHandler: func(service apiSyncService, identity httpapi.IdentityProvider, metrics *observability.Metrics, demoUIEnabled bool) http.Handler {
+			return httpapi.NewHandler(service, identity, metrics, httpapi.WithDemoUI(demoUIEnabled))
 		},
 		newServer: func(config.Config, http.Handler) httpServer { return newFakeHTTPServer() },
 		serve:     func(context.Context, httpServer, time.Duration) error { return nil },

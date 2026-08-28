@@ -19,6 +19,7 @@ func TestLoadUsesDevelopmentDefaultsAndParsesConfiguredValues(t *testing.T) {
 	t.Setenv("MYSQL_CONN_MAX_IDLE_TIME", "5m")
 	t.Setenv("SHUTDOWN_TIMEOUT", "20s")
 	t.Setenv("DEV_TRUSTED_HEADERS", "true")
+	t.Setenv("DEMO_UI_ENABLED", "true")
 	t.Setenv("HTTP_ADDR", ":9090")
 	t.Setenv("REDIS_ADDR", "redis:6379")
 	t.Setenv("REDIS_USERNAME", "bookshelf")
@@ -46,6 +47,9 @@ func TestLoadUsesDevelopmentDefaultsAndParsesConfiguredValues(t *testing.T) {
 	}
 	if !cfg.TrustedHeaders {
 		t.Fatal("TrustedHeaders = false, want true")
+	}
+	if !cfg.DemoUIEnabled {
+		t.Fatal("DemoUIEnabled = false, want true")
 	}
 	if cfg.ClusterDSNs["0"] != "user:pass@tcp(mysql-0:3306)/bookshelf" {
 		t.Fatalf("ClusterDSNs[0] = %q", cfg.ClusterDSNs["0"])
@@ -91,6 +95,9 @@ func TestLoadUsesLocalProcessDefaultsInTestMode(t *testing.T) {
 	}
 	if cfg.HTTPAddr != ":8080" || cfg.RedisDB != 0 {
 		t.Fatalf("process defaults = (%q, %d), want (:8080, 0)", cfg.HTTPAddr, cfg.RedisDB)
+	}
+	if cfg.DemoUIEnabled {
+		t.Fatal("DemoUIEnabled = true, want false by default")
 	}
 	if cfg.KafkaPublishTimeout != 5*time.Second || cfg.KafkaTopicPartitions != 8 || cfg.KafkaTopicRetention != 7*24*time.Hour || cfg.KafkaTopicReplicationFactor != 1 || cfg.RelayHTTPAddr != ":8081" {
 		t.Fatalf("Kafka/Relay HTTP defaults = (%v, %d, %v, %d, %q)", cfg.KafkaPublishTimeout, cfg.KafkaTopicPartitions, cfg.KafkaTopicRetention, cfg.KafkaTopicReplicationFactor, cfg.RelayHTTPAddr)
@@ -143,6 +150,7 @@ func TestLoadRejectsInvalidProcessSettings(t *testing.T) {
 		value string
 	}{
 		{name: "redis database", key: "REDIS_DB", value: "-1"},
+		{name: "demo UI", key: "DEMO_UI_ENABLED", value: "sometimes"},
 		{name: "relay batch", key: "RELAY_BATCH_SIZE", value: "0"},
 		{name: "relay retries", key: "RELAY_MAX_RETRIES", value: "65536"},
 		{name: "relay lease", key: "RELAY_LEASE_DURATION", value: "never"},

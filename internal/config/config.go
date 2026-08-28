@@ -19,6 +19,7 @@ const (
 type Config struct {
 	Environment                 string
 	TrustedHeaders              bool
+	DemoUIEnabled               bool
 	HTTPAddr                    string
 	ClusterDSNs                 map[string]string
 	SlotMap                     [256]string
@@ -130,6 +131,9 @@ func loadAPI(cfg Config) (Config, error) {
 
 	var err error
 	if cfg.TrustedHeaders, err = boolValue("DEV_TRUSTED_HEADERS", false); err != nil {
+		return Config{}, err
+	}
+	if cfg.DemoUIEnabled, err = boolValue("DEMO_UI_ENABLED", false); err != nil {
 		return Config{}, err
 	}
 	if cfg.TrustedHeaders && cfg.Environment != "development" && cfg.Environment != "test" {

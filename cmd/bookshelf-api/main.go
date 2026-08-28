@@ -46,7 +46,7 @@ type dependencies struct {
 	openRedis     func(context.Context, config.Config) (redisConnection, shelfsync.SessionStore, error)
 	newMetrics    func([]observability.Readiness, map[string]*sql.DB) *observability.Metrics
 	newRepository func(mysqlstore.Observer) shelfsync.Repository
-	newHandler    func(apiSyncService, httpapi.IdentityProvider, *observability.Metrics) http.Handler
+	newHandler    func(apiSyncService, httpapi.IdentityProvider, *observability.Metrics, bool) http.Handler
 	newServer     func(config.Config, http.Handler) httpServer
 	serve         func(context.Context, httpServer, time.Duration) error
 }
@@ -96,8 +96,8 @@ func productionDependencies() dependencies {
 		newRepository: func(observer mysqlstore.Observer) shelfsync.Repository {
 			return mysqlstore.NewRepository(mysqlstore.WithObserver(observer))
 		},
-		newHandler: func(service apiSyncService, identity httpapi.IdentityProvider, metrics *observability.Metrics) http.Handler {
-			return httpapi.NewHandler(service, identity, metrics)
+		newHandler: func(service apiSyncService, identity httpapi.IdentityProvider, metrics *observability.Metrics, demoUIEnabled bool) http.Handler {
+			return httpapi.NewHandler(service, identity, metrics, httpapi.WithDemoUI(demoUIEnabled))
 		},
 		newServer: func(cfg config.Config, handler http.Handler) httpServer {
 			return newHTTPServer(cfg, handler)
@@ -140,7 +140,7 @@ func run(ctx context.Context, cfg config.Config, deps dependencies) (resultErr e
 	repository := deps.newRepository(metrics)
 	service := shelfsync.NewService(router, repository, sessions)
 	identity := httpapi.NewIdentityProvider(cfg.TrustedHeaders)
-	handler := deps.newHandler(service, identity, metrics)
+	handler := deps.newHandler(service, identity, metrics, cfg.DemoUIEnabled)
 	server := deps.newServer(cfg, handler)
 	if err := deps.serve(ctx, server, cfg.ShutdownTimeout); err != nil {
 		return fmt.Errorf("serve HTTP: %w", observability.CategorizeProcessError(observability.ProcessErrorHTTP, err))
