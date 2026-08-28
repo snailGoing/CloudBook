@@ -264,9 +264,9 @@ func redactedChangePayload(cacheVersion uint64, states []domain.BookState) ([]by
 		Type   domain.OperationType `json:"type"`
 	}
 	payload := struct {
-		CacheVersion uint64   `json:"cache_version"`
+		CacheVersion string   `json:"cache_version"`
 		Changes      []change `json:"changes"`
-	}{CacheVersion: cacheVersion, Changes: make([]change, 0, len(states))}
+	}{CacheVersion: strconv.FormatUint(cacheVersion, 10), Changes: make([]change, 0, len(states))}
 	for _, state := range states {
 		payload.Changes = append(payload.Changes, change{BookID: strconv.FormatUint(state.BookID, 10), Type: state.LastOpType})
 	}

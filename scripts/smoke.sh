@@ -108,7 +108,7 @@ set -e
 
 matched=false
 while IFS=$'\t' read -r key payload; do
-  if [[ "$key" == "$user_id" ]] && jq -e '.cache_version == 3 and (.changes | any(.book_id == "100000" and .type == "REMOVE"))' <<<"$payload" >/dev/null 2>&1; then
+  if [[ "$key" == "$user_id" ]] && jq -e '.cache_version == "3" and (.changes | any(.book_id == "100000" and .type == "REMOVE"))' <<<"$payload" >/dev/null 2>&1; then
     matched=true
     break
   fi

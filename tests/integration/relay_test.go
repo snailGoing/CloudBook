@@ -125,7 +125,7 @@ func headerHex(record *kgo.Record, name string) string {
 func assertRedactedPayload(t testing.TB, payload []byte, version, bookID uint64) {
 	t.Helper()
 	var decoded struct {
-		CacheVersion uint64 `json:"cache_version"`
+		CacheVersion string `json:"cache_version"`
 		Changes      []struct {
 			BookID string `json:"book_id"`
 			Type   string `json:"type"`
@@ -134,7 +134,7 @@ func assertRedactedPayload(t testing.TB, payload []byte, version, bookID uint64)
 	if err := json.Unmarshal(payload, &decoded); err != nil {
 		t.Fatalf("decode Kafka payload %q: %v", payload, err)
 	}
-	if decoded.CacheVersion != version || len(decoded.Changes) != 1 || decoded.Changes[0].BookID != strconv.FormatUint(bookID, 10) {
+	if decoded.CacheVersion != strconv.FormatUint(version, 10) || len(decoded.Changes) != 1 || decoded.Changes[0].BookID != strconv.FormatUint(bookID, 10) {
 		t.Fatalf("Kafka payload = %#v, want version %d/book %d", decoded, version, bookID)
 	}
 	text := string(payload)

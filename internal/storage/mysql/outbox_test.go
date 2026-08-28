@@ -26,7 +26,7 @@ func TestOutboxClaimLocksEligibleEventsAndCommitsLeaseBeforeReturning(t *testing
 	eventID := []byte{0x01, 0x9a, 0x12, 0x34, 0x56, 0x78, 0x7a, 0xbc, 0x8d, 0xef, 0, 1, 2, 3, 4, 5}
 	traceID := []byte{0x01, 0x9a, 0x12, 0x34, 0x56, 0x79, 0x7a, 0xbc, 0x8d, 0xef, 0, 1, 2, 3, 4, 6}
 	deviceID := mustUUIDBytes(t, uploadDeviceID)
-	payload := `{"cache_version":9,"changes":[{"book_id":"7","type":"ADD"}]}`
+	payload := `{"cache_version":"9","changes":[{"book_id":"7","type":"ADD"}]}`
 
 	mock.ExpectBegin()
 	mock.ExpectQuery(claimQuery).

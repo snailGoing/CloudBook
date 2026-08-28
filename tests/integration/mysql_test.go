@@ -54,7 +54,8 @@ func TestBothMySQLClustersHaveIdempotentV7Schema(t *testing.T) {
 func TestRealMySQLUploadNOWAITCASChunkingNoChangeAndAtomicRollback(t *testing.T) {
 	userID := uniqueUserID()
 	cleanupUser(t, userID)
-	route := testRoute(t, userID)
+	router := testRouter(t)
+	route := router.Route(userID)
 	repository := mysqlstore.NewRepository()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -109,20 +110,46 @@ func TestRealMySQLUploadNOWAITCASChunkingNoChangeAndAtomicRollback(t *testing.T)
 	assertDurableCounts(t, route, userID, 1, 51, 1)
 
 	trigger := fmt.Sprintf("integration_fail_outbox_%x", uniqueSequence.Add(1))
-	if _, err := route.Writer.ExecContext(ctx, `CREATE TRIGGER `+trigger+` BEFORE INSERT ON `+route.OutboxTable+` FOR EACH ROW SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='integration rollback'`); err != nil {
+	triggerExists := false
+	createTrigger := fmt.Sprintf(`CREATE TRIGGER %s BEFORE INSERT ON %s FOR EACH ROW BEGIN
+		IF NEW.slot_id = %d AND NEW.user_id = %d THEN
+			SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT='integration rollback';
+		END IF;
+	END`, trigger, route.OutboxTable, route.SlotID, userID)
+	if _, err := route.Writer.ExecContext(ctx, createTrigger); err != nil {
 		t.Fatalf("create rollback trigger: %v", err)
 	}
+	triggerExists = true
 	t.Cleanup(func() {
+		if !triggerExists {
+			return
+		}
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cleanupCancel()
-		_, _ = route.Writer.ExecContext(cleanupCtx, `DROP TRIGGER IF EXISTS `+trigger)
+		if _, err := route.Writer.ExecContext(cleanupCtx, `DROP TRIGGER IF EXISTS `+trigger); err != nil {
+			t.Errorf("cleanup rollback trigger %s: %v", trigger, err)
+		}
 	})
+	otherUserID := userID + 1
+	otherRoute := router.Route(otherUserID)
+	for otherRoute.ClusterID != route.ClusterID || otherRoute.OutboxTable != route.OutboxTable {
+		otherUserID++
+		otherRoute = router.Route(otherUserID)
+	}
+	cleanupUser(t, otherUserID)
+	if err := repository.EnsureAccount(ctx, otherRoute, otherUserID); err != nil {
+		t.Fatalf("EnsureAccount(unrelated user) error = %v", err)
+	}
+	if _, err := repository.Upload(ctx, otherRoute, otherUserID, normalizedAdds(0, 29000, 1)); err != nil {
+		t.Fatalf("Upload(unrelated user sharing Outbox table) error = %v", err)
+	}
 	if _, err := repository.Upload(ctx, route, userID, normalizedAdds(1, 30000, 1)); err == nil || !strings.Contains(err.Error(), "insert Outbox event") {
 		t.Fatalf("Upload(triggered Outbox failure) error = %v, want insert failure", err)
 	}
 	if _, err := route.Writer.ExecContext(ctx, `DROP TRIGGER IF EXISTS `+trigger); err != nil {
 		t.Fatalf("drop rollback trigger: %v", err)
 	}
+	triggerExists = false
 	assertDurableCounts(t, route, userID, 1, 51, 1)
 }
 

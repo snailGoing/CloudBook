@@ -92,7 +92,7 @@ func TestRelayRestartRecoversExpiredProcessingLease(t *testing.T) {
 	route := testRoute(t, userID)
 	eventID := uuidBytes(t, uniqueUUID())
 	deviceID := uuidBytes(t, testDeviceID)
-	payload := `{"cache_version":1,"changes":[{"book_id":"7201","type":"ADD"}]}`
+	payload := `{"cache_version":"1","changes":[{"book_id":"7201","type":"ADD"}]}`
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_, err := route.Writer.ExecContext(ctx, `INSERT INTO `+route.OutboxTable+`
@@ -162,9 +162,18 @@ func (repository *commitUnknownRepository) Upload(context.Context, routing.Route
 }
 
 type composeResume struct {
-	t       *testing.T
-	service string
-	once    sync.Once
+	t           *testing.T
+	service     string
+	mu          sync.Mutex
+	restored    bool
+	inspect     func(string) (composeServiceState, error)
+	unpause     func(string) error
+	waitHealthy func(string, time.Duration) error
+}
+
+type composeServiceState struct {
+	Health string `json:"Health"`
+	State  string `json:"State"`
 }
 
 func pauseComposeService(t *testing.T, service string) func() {
@@ -172,62 +181,96 @@ func pauseComposeService(t *testing.T, service string) func() {
 	if err := runCompose("pause", service); err != nil {
 		t.Fatalf("pause Compose service %s: %v", service, err)
 	}
-	resume := &composeResume{t: t, service: service}
+	resume := &composeResume{
+		t:       t,
+		service: service,
+		inspect: inspectComposeService,
+		unpause: func(service string) error {
+			return runCompose("unpause", service)
+		},
+		waitHealthy: waitComposeServiceHealthy,
+	}
 	t.Cleanup(resume.cleanup)
 	return resume.must
 }
 
 func (resume *composeResume) must() {
-	resume.once.Do(func() {
-		if err := runCompose("unpause", resume.service); err != nil {
-			resume.t.Fatalf("unpause Compose service %s: %v", resume.service, err)
-		}
-		if err := waitComposeServiceHealthy(resume.service, 20*time.Second); err != nil {
-			resume.t.Fatalf("wait for Compose service %s after unpause: %v", resume.service, err)
-		}
-	})
+	resume.t.Helper()
+	if err := resume.restore(); err != nil {
+		resume.t.Fatalf("restore Compose service %s: %v", resume.service, err)
+	}
 }
 
 func (resume *composeResume) cleanup() {
-	resume.once.Do(func() {
-		if err := runCompose("unpause", resume.service); err != nil {
-			resume.t.Errorf("cleanup unpause Compose service %s: %v", resume.service, err)
-			return
+	resume.t.Helper()
+	if err := resume.restore(); err != nil {
+		resume.t.Errorf("cleanup restore Compose service %s: %v", resume.service, err)
+	}
+}
+
+func (resume *composeResume) restore() error {
+	resume.mu.Lock()
+	defer resume.mu.Unlock()
+	if resume.restored {
+		return nil
+	}
+	state, err := resume.inspect(resume.service)
+	if err != nil {
+		return fmt.Errorf("inspect state: %w", err)
+	}
+	if state.State == "running" && state.Health == "healthy" {
+		resume.restored = true
+		return nil
+	}
+	switch state.State {
+	case "paused":
+		if err := resume.unpause(resume.service); err != nil {
+			return fmt.Errorf("unpause: %w", err)
 		}
-		if err := waitComposeServiceHealthy(resume.service, 20*time.Second); err != nil {
-			resume.t.Errorf("cleanup wait for Compose service %s after unpause: %v", resume.service, err)
-		}
-	})
+	case "running":
+		// A prior attempt may have unpaused the service before its health wait failed.
+	default:
+		return fmt.Errorf("unexpected state=%s health=%s", state.State, state.Health)
+	}
+	if err := resume.waitHealthy(resume.service, 20*time.Second); err != nil {
+		return fmt.Errorf("wait for health: %w", err)
+	}
+	resume.restored = true
+	return nil
 }
 
 func waitComposeServiceHealthy(service string, timeout time.Duration) error {
 	deadline := time.Now().Add(timeout)
 	var lastState string
 	for {
-		command := exec.Command("docker", "compose", "-f", "deploy/compose.yaml", "ps", "--format", "json", service)
-		command.Dir = repositoryRoot()
-		output, err := command.CombinedOutput()
+		state, err := inspectComposeService(service)
 		if err == nil {
-			var state struct {
-				Health string `json:"Health"`
-				State  string `json:"State"`
-			}
-			if decodeErr := json.Unmarshal(output, &state); decodeErr == nil {
-				lastState = fmt.Sprintf("state=%s health=%s", state.State, state.Health)
-				if state.State == "running" && state.Health == "healthy" {
-					return nil
-				}
-			} else {
-				lastState = strings.TrimSpace(string(output))
+			lastState = fmt.Sprintf("state=%s health=%s", state.State, state.Health)
+			if state.State == "running" && state.Health == "healthy" {
+				return nil
 			}
 		} else {
-			lastState = strings.TrimSpace(string(output))
+			lastState = err.Error()
 		}
 		if time.Now().After(deadline) {
 			return fmt.Errorf("timed out after %s (last %s)", timeout, lastState)
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
+}
+
+func inspectComposeService(service string) (composeServiceState, error) {
+	command := exec.Command("docker", "compose", "-f", "deploy/compose.yaml", "ps", "--format", "json", service)
+	command.Dir = repositoryRoot()
+	output, err := command.CombinedOutput()
+	if err != nil {
+		return composeServiceState{}, errors.New(strings.TrimSpace(string(output)) + ": " + err.Error())
+	}
+	var state composeServiceState
+	if err := json.Unmarshal(output, &state); err != nil {
+		return composeServiceState{}, fmt.Errorf("decode Compose state %q: %w", strings.TrimSpace(string(output)), err)
+	}
+	return state, nil
 }
 
 func stopComposeService(t *testing.T, service string) {

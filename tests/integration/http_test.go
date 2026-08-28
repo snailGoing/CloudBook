@@ -365,15 +365,97 @@ func testRoute(t testing.TB, userID uint64) routing.Route {
 func cleanupUser(t testing.TB, userID uint64) {
 	t.Helper()
 	route := testRoute(t, userID)
-	cleanup := func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	cleanup := func() error {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		_, _ = route.Writer.ExecContext(ctx, "DELETE FROM `"+route.OutboxTable+"` WHERE slot_id=? AND user_id=?", route.SlotID, userID)
-		_, _ = route.Writer.ExecContext(ctx, "DELETE FROM `"+route.StateTable+"` WHERE slot_id=? AND user_id=?", route.SlotID, userID)
-		_, _ = route.Writer.ExecContext(ctx, "DELETE FROM user_sync_clock WHERE slot_id=? AND user_id=?", route.SlotID, userID)
+		return cleanupUserRows(ctx, route, userID, 100, 100*time.Millisecond)
 	}
-	cleanup()
-	t.Cleanup(cleanup)
+	if err := cleanup(); err != nil {
+		t.Fatalf("initial cleanup for user %d: %v", userID, err)
+	}
+	t.Cleanup(func() {
+		if err := cleanup(); err != nil {
+			t.Errorf("cleanup for user %d: %v", userID, err)
+		}
+	})
+}
+
+func cleanupUserRows(ctx context.Context, route routing.Route, userID uint64, attempts int, retryDelay time.Duration) error {
+	for attempt := 1; attempt <= attempts; attempt++ {
+		tx, err := route.Writer.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelReadCommitted})
+		if err != nil {
+			return fmt.Errorf("begin cleanup transaction: %w", err)
+		}
+		processing, err := lockCleanupOutboxRows(ctx, tx, route, userID)
+		if err != nil {
+			_ = tx.Rollback()
+			return err
+		}
+		if processing {
+			if err := tx.Rollback(); err != nil {
+				return fmt.Errorf("rollback cleanup retry: %w", err)
+			}
+			if attempt == attempts {
+				return fmt.Errorf("Outbox rows still PROCESSING after %d attempts", attempts)
+			}
+			timer := time.NewTimer(retryDelay)
+			select {
+			case <-ctx.Done():
+				if !timer.Stop() {
+					<-timer.C
+				}
+				return fmt.Errorf("wait to retry cleanup: %w", ctx.Err())
+			case <-timer.C:
+			}
+			continue
+		}
+
+		queries := []struct {
+			name  string
+			query string
+		}{
+			{name: "Outbox", query: "DELETE FROM `" + route.OutboxTable + "` WHERE slot_id=? AND user_id=?"},
+			{name: "state", query: "DELETE FROM `" + route.StateTable + "` WHERE slot_id=? AND user_id=?"},
+			{name: "clock", query: "DELETE FROM user_sync_clock WHERE slot_id=? AND user_id=?"},
+		}
+		for _, deletion := range queries {
+			if _, err := tx.ExecContext(ctx, deletion.query, route.SlotID, userID); err != nil {
+				_ = tx.Rollback()
+				return fmt.Errorf("delete cleanup %s rows: %w", deletion.name, err)
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("commit cleanup transaction: %w", err)
+		}
+		return nil
+	}
+	return fmt.Errorf("cleanup exhausted without an attempt")
+}
+
+func lockCleanupOutboxRows(ctx context.Context, tx *sql.Tx, route routing.Route, userID uint64) (bool, error) {
+	rows, err := tx.QueryContext(ctx, "SELECT status FROM `"+route.OutboxTable+"` WHERE slot_id=? AND user_id=? FOR UPDATE", route.SlotID, userID)
+	if err != nil {
+		return false, fmt.Errorf("lock cleanup Outbox rows: %w", err)
+	}
+	processing := false
+	for rows.Next() {
+		var status uint8
+		if err := rows.Scan(&status); err != nil {
+			_ = rows.Close()
+			return false, fmt.Errorf("scan cleanup Outbox status: %w", err)
+		}
+		if status == 1 {
+			processing = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return false, fmt.Errorf("iterate cleanup Outbox rows: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return false, fmt.Errorf("close cleanup Outbox rows: %w", err)
+	}
+	return processing, nil
 }
 
 func queryRow(t testing.TB, db *sql.DB, query string, args ...any) *sql.Row {

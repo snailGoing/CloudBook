@@ -48,7 +48,7 @@ func TestUploadCommitsStateVersionAndOneRedactedOutbox(t *testing.T) {
 			capturedEventID,
 			uint16(17), uint64(9), uint64(9), capturedEventID,
 			mustUUIDBytes(t, uploadDeviceID),
-			`{"cache_version":9,"changes":[{"book_id":"7","type":"ADD"}]}`,
+			`{"cache_version":"9","changes":[{"book_id":"7","type":"ADD"}]}`,
 			uint8(0), uint16(0), time.UnixMilli(5_000).UTC(), time.UnixMilli(5_000).UTC(),
 		).
 		WillReturnResult(sqlmock.NewResult(0, 1))
@@ -91,7 +91,7 @@ func TestUploadRemovePersistsExactFullStateWhilePreservingHistory(t *testing.T) 
 			capturedEventID,
 			uint16(17), uint64(9), uint64(9), capturedEventID,
 			mustUUIDBytes(t, uploadDeviceID),
-			`{"cache_version":9,"changes":[{"book_id":"7","type":"REMOVE"}]}`,
+			`{"cache_version":"9","changes":[{"book_id":"7","type":"REMOVE"}]}`,
 			uint8(0), uint16(0), time.UnixMilli(5_000).UTC(), time.UnixMilli(5_000).UTC(),
 		).
 		WillReturnResult(sqlmock.NewResult(0, 1))

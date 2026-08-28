@@ -1,6 +1,7 @@
 package redis_test
 
 import (
+	"math"
 	"strings"
 	"testing"
 
@@ -31,6 +32,47 @@ func TestCodecRoundTripPreservesPagePayload(t *testing.T) {
 	}
 }
 
+func TestCodecRoundTripAcceptsSchemaMaximumPage(t *testing.T) {
+	state := domain.BookState{
+		BookID:            math.MaxUint64,
+		BookName:          strings.Repeat("<", 255),
+		Author:            strings.Repeat(">", 255),
+		CoverURI:          strings.Repeat("&", 512),
+		OnShelf:           true,
+		AddedAtMS:         math.MaxInt64,
+		RemovedAtMS:       math.MaxInt64,
+		LastReadAtMS:      math.MaxInt64,
+		HasProgress:       true,
+		ChapterID:         math.MaxUint64,
+		ChapterOrder:      math.MaxUint32,
+		ContentVersion:    math.MaxUint64,
+		AnchorID:          strings.Repeat("<", 64),
+		AnchorOffset:      math.MaxUint32,
+		PercentBP:         10_000,
+		LastOpType:        domain.UpdateProgress,
+		LastChangedAtMS:   math.MaxInt64,
+		LastDeviceID:      "ffffffff-ffff-4fff-bfff-ffffffffffff",
+		LastChangeVersion: math.MaxUint64,
+	}
+	want := domain.PullPagePayload{Mode: domain.SyncFull, Items: make([]domain.BookState, 200)}
+	for index := range want.Items {
+		want.Items[index] = state
+		want.Items[index].BookID -= uint64(index)
+	}
+
+	encoded, err := redisstore.EncodePage(want)
+	if err != nil {
+		t.Fatalf("EncodePage() error = %v", err)
+	}
+	got, err := redisstore.DecodePage(encoded)
+	if err != nil {
+		t.Fatalf("DecodePage() error = %v", err)
+	}
+	if !equalPayload(got, want) {
+		t.Fatalf("decoded schema-maximum page did not round trip")
+	}
+}
+
 func TestDecodePageRejectsCorruptCompressedPayload(t *testing.T) {
 	_, err := redisstore.DecodePage([]byte("not a zstandard frame"))
 	if err == nil {
@@ -46,7 +88,7 @@ func TestDecodePageRejectsDecodedPayloadOverSchemaBound(t *testing.T) {
 		t.Fatalf("NewWriter() error = %v", err)
 	}
 	defer encoder.Close()
-	raw := []byte(`{"mode":"FULL","items":[],"padding":"` + strings.Repeat("x", (1<<20)+1) + `"}`)
+	raw := []byte(`{"mode":"FULL","items":[],"padding":"` + strings.Repeat("x", redisstore.MaxDecodedPageBytes+1) + `"}`)
 	encoded := encoder.EncodeAll(raw, nil)
 
 	if _, err := redisstore.DecodePage(encoded); err == nil {

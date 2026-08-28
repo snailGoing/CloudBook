@@ -357,7 +357,7 @@ func testConfig(clock relay.Clock) relay.Config {
 }
 
 func testEvent(userID uint64) domain.OutboxEvent {
-	return domain.OutboxEvent{EventID: domain.UUID{1, 2, 3}, UserID: userID, Payload: []byte(`{"cache_version":9}`)}
+	return domain.OutboxEvent{EventID: domain.UUID{1, 2, 3}, UserID: userID, Payload: []byte(`{"cache_version":"9"}`)}
 }
 
 func equalStrings(got, want []string) bool {

@@ -4,6 +4,7 @@ package integration_test
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"reflect"
 	"strings"
@@ -11,6 +12,7 @@ import (
 	"time"
 
 	"github.com/snailGoing/CloudBook/internal/domain"
+	"github.com/snailGoing/CloudBook/internal/routing"
 	redisstore "github.com/snailGoing/CloudBook/internal/session/redis"
 	redisclient "github.com/redis/go-redis/v9"
 )
@@ -37,10 +39,20 @@ func TestRealRedisPaginationIsImmutableOwnedOrderedAndFixedTTL(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read initial session TTL: %v", err)
 	}
+	if ttlBefore <= 0 || ttlBefore > redisstore.SessionTTL {
+		t.Fatalf("initial session TTL = %s, want positive and at most %s", ttlBefore, redisstore.SessionTTL)
+	}
+
+	status, mutated := client.upload(1, removeOperation(5002))
+	assertStatus(t, status, http.StatusOK, mutated)
+	assertApplied(t, mutated, 2)
 
 	status, second := client.next(first.SyncID, 2)
 	assertStatus(t, status, http.StatusOK, second)
 	assertNoEarlyVersion(t, second)
+	if len(second.Items) != 1 || second.Items[0].BookID != "5002" || !second.Items[0].OnShelf || second.Items[0].LastOpType != string(domain.Add) || second.Items[0].LastChangeVersion != "1" {
+		t.Fatalf("old session page 2 = %#v, want original version-1 ADD state", second.Items)
+	}
 	status, replay := client.next(first.SyncID, 2)
 	assertStatus(t, status, http.StatusOK, replay)
 	if !reflect.DeepEqual(pagePayload(second), pagePayload(replay)) {
@@ -68,11 +80,19 @@ func TestRealRedisPaginationIsImmutableOwnedOrderedAndFixedTTL(t *testing.T) {
 	if last.NextPage != nil || len(last.Items) != 1 {
 		t.Fatalf("last page = %#v, want final one-item page", last)
 	}
+	if last.Items[0].BookID != "5003" || last.Items[0].LastChangeVersion != "1" {
+		t.Fatalf("old session final item = %#v, want original version-1 state", last.Items[0])
+	}
 	status, beyond := client.next(first.SyncID, 4)
 	assertStatus(t, status, http.StatusInternalServerError, beyond)
 	if beyond.Code != "SYNC_SESSION_CORRUPTED" {
 		t.Fatalf("page beyond final code = %q, want SYNC_SESSION_CORRUPTED", beyond.Code)
 	}
+
+	versionOne := uint64(1)
+	status, fresh := client.pull(&versionOne, 200)
+	assertStatus(t, status, http.StatusOK, fresh)
+	assertBook(t, fresh, 5002, false, domain.Remove, 2)
 }
 
 func pagePayload(response apiResponse) apiResponse {
@@ -123,20 +143,36 @@ func TestRealRedisRejectsJumpCorruptionExpirationAndOversizedSessionAtomically(t
 	identity := domain.Identity{UserID: uniqueUserID(), DeviceID: testDeviceID}
 	store := redisstore.New(redis)
 	projection := domain.PullProjection{Mode: domain.SyncFull, TargetVersion: 99, States: schemaSizedNoisyStates(5200)}
-	before, err := redis.Keys(context.Background(), "bs:sync-session:*").Result()
+	ownedPrefix := fmt.Sprintf("bs:sync-session:%016x:*", routing.HashUserID(identity.UserID))
+	t.Cleanup(func() {
+		keys, err := redis.Keys(context.Background(), ownedPrefix).Result()
+		if err != nil {
+			t.Errorf("list owned Redis sessions during cleanup: %v", err)
+			return
+		}
+		if len(keys) > 0 {
+			if err := redis.Del(context.Background(), keys...).Err(); err != nil {
+				t.Errorf("delete owned Redis sessions during cleanup: %v", err)
+			}
+		}
+	})
+	before, err := redis.Keys(context.Background(), ownedPrefix).Result()
 	if err != nil {
-		t.Fatalf("list Redis keys before oversized create: %v", err)
+		t.Fatalf("list owned Redis sessions before oversized create: %v", err)
+	}
+	if len(before) != 0 {
+		t.Fatalf("owned Redis sessions before oversized create = %v, want none", before)
 	}
 	_, err = store.Create(context.Background(), identity, projection, redisstore.MaxPageItems)
 	if err != domain.ErrSyncResultTooLarge {
 		t.Fatalf("Create(oversized) error = %v, want %v", err, domain.ErrSyncResultTooLarge)
 	}
-	after, err := redis.Keys(context.Background(), "bs:sync-session:*").Result()
+	after, err := redis.Keys(context.Background(), ownedPrefix).Result()
 	if err != nil {
-		t.Fatalf("list Redis keys after oversized create: %v", err)
+		t.Fatalf("list owned Redis sessions after oversized create: %v", err)
 	}
-	if len(after) != len(before) {
-		t.Fatalf("oversized Create changed Redis session count from %d to %d", len(before), len(after))
+	if len(after) != 0 {
+		t.Fatalf("oversized Create left owned Redis sessions = %v, want none", after)
 	}
 }
 
