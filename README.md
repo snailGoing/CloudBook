@@ -4,6 +4,16 @@ Cloud Bookshelf v7 is a sharded bookshelf synchronization service. The local
 stack runs two MySQL 8 clusters, Redis 7, a single-node Kafka KRaft broker, the
 HTTP API, the schema migrator, and the transactional Outbox relay.
 
+## 多设备单账号云同步演示
+
+下图和循环演示由仓库内嵌 Web 验证台的真实操作生成：设备 A 新增图书并上传，设备 B 拉取后修改阅读进度，设备 A 再拉取进度并发起删除，最终两端同步为空书架。
+
+![CloudBook 双设备阅读进度同步](docs/assets/cloudbook-multi-device-demo.png)
+
+![CloudBook 多设备单账号云同步完整演示](docs/assets/cloudbook-multi-device-demo.gif)
+
+[播放 MP4 演示](docs/assets/cloudbook-multi-device-demo.mp4) · [查看技术方案与架构设计](docs/architecture.md)
+
 ## Local Setup
 
 Local development requires Go 1.23, Docker Compose, `curl`, and `jq`. Install
