@@ -12,7 +12,7 @@ HTTP API, the schema migrator, and the transactional Outbox relay.
 
 ![CloudBook 多设备单账号云同步完整演示](docs/assets/cloudbook-multi-device-demo.gif)
 
-[播放 MP4 演示](docs/assets/cloudbook-multi-device-demo.mp4) · [查看技术方案与架构设计](docs/architecture.md)
+[播放 MP4 演示](docs/assets/cloudbook-multi-device-demo.mp4) · [查看技术方案与架构设计](docs/architecture.md) · [系统化学习业务类图、模块关系与程序流程](docs/business-architecture-guide.md)
 
 ## Local Setup
 
